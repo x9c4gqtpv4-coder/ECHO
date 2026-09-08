@@ -248,6 +248,17 @@ def choose_anchor(records: list[dict[str, object]]) -> tuple[int, list[dict[str,
 def apply_region_plans(
     image: Image.Image, plans: list[RegionPlan], *, tile_rows: int = 256
 ) -> tuple[Image.Image, dict[str, object]]:
+    # A crop pads silently when geometry is wrong. Validate even identity/no-op
+    # requests: neither an empty transform nor clipping makes a bad mask valid.
+    if type(tile_rows) is not int or tile_rows <= 0:
+        raise ValueError("tile_rows must be a positive integer")
+    for plan in plans:
+        if plan.mask.size != image.size or plan.mask.mode != "L":
+            raise ValueError("Region mask must be an exact-size 8-bit grayscale image; no implicit resize/conversion")
+        if not np.isfinite(plan.strength) or not 0 <= plan.strength <= 1:
+            raise ValueError("Region strength must be finite in [0,1]")
+        if any(not np.isfinite(v) or v < 0 for v in (plan.luminance_cap, plan.chroma_cap)):
+            raise ValueError("Region adjustment caps must be finite and non-negative")
     exact_identity = all(
         plan.source.l_quantiles == plan.target.l_quantiles
         and plan.source.a_median == plan.target.a_median
@@ -328,6 +339,7 @@ def apply_region_plans(
             0.0 if editable_pixels == 0 else 100.0 * newly_clipped / editable_pixels, 6
         ),
         "unauthorized_changed_pixels": unauthorized_changed,
+        "mask_alignment_status": "unverified_not_implied_by_unchanged_outside_pixels",
         "plans": [
             {
                 "region": plan.name,

@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "batch-color-standardizer"
-version = "0.6.0"
+version = "0.6.1"
 description = "ECHO: reference-guided color consistency for fashion SKU image sets"
 readme = "README.md"
 license = "MIT"
@@ -21,6 +21,9 @@ classifiers = [
 ]
 
 [project.optional-dependencies]
+matting = [
+  "pymatting==1.1.15",
+]
 semantic = [
   "mediapipe==1.0.1",
 ]

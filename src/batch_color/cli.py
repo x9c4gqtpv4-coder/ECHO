@@ -61,14 +61,20 @@ def _doctor() -> int:
     )
     print("Fine ATR18 adapter: available; local audited safetensors model required")
     print(f"Fine parser dependencies installed: {'yes' if fine_dependencies else 'no (optional)'}")
+    print(f"CPU edge matting installed: {'yes' if importlib.util.find_spec('pymatting') else 'no (optional matting extra)'}")
     print("Automatic quality approval: unavailable; use sku-review for explicit human approval")
     return 0 if supported_python else 1
 
 
 def _reference_profile(args, name):
     reference, info = load_srgb(args.reference)
-    result = get_background_mask(args.reference, reference, backend=args.mask_backend,
-                                 quality=args.mask_quality, mask_path=args.reference_mask)
+    if getattr(args, "reference_edge_mask_report", None):
+        if args.reference_mask:
+            raise ValueError("Choose reference-mask OR reference-edge-mask-report, not both")
+        result = _bound_edge_background(args.reference_edge_mask_report, reference)
+    else:
+        result = get_background_mask(args.reference, reference, backend=args.mask_backend,
+                                     quality=args.mask_quality, mask_path=args.reference_mask)
     profile = create_profile(reference, info, name=name, background_mask=result.background_mask,
                              mask_backend=result.backend,
                              mask_metadata={"configuration": backend_identity(args.mask_backend, args.mask_quality),
@@ -125,6 +131,11 @@ def _prepare_write_set(args, *, matching):
             args.reference_mask_output = str(args.output) + ".reference-mask.png"
     inputs = [args.input, args.reference if matching else args.profile]
     inputs.extend(p for p in (args.background_mask, args.protected_mask) if p)
+    for option in ("edge_mask_report", "reference_edge_mask_report"):
+        package = getattr(args, option, None)
+        if package:
+            from batch_color.mask_edges_cli import package_inputs
+            inputs.extend(package_inputs(package))
     if matching and args.reference_mask:
         inputs.append(args.reference_mask)
     outputs = [args.output, args.preview, args.mask_output, args.report]
@@ -139,9 +150,25 @@ def _prepare_write_set(args, *, matching):
     return {str(Path(p)): file_hash(p) for p in inputs}
 
 
+def _bound_edge_background(report_path, image):
+    from PIL import Image
+    from batch_color.mask_edges_cli import load_bound_alpha
+    from batch_color.masking import MaskResult
+    alpha = load_bound_alpha(report_path, image)
+    background = Image.fromarray(np.rint((1-alpha)*255).astype(np.uint8))
+    return MaskResult(background, "image-bound-cpu-matting",
+                      message="Verified package/pixel binding; semantic alignment unverified; legacy renderer uses 8-bit alpha",
+                      cacheable=False)
+
+
 def _finish(args, source, source_info, profile, input_hashes, reference=None, reference_mask=None):
-    mask_result = get_background_mask(args.input, source, backend=args.mask_backend,
-                                     quality=args.mask_quality, mask_path=args.background_mask)
+    if getattr(args, "edge_mask_report", None):
+        if args.background_mask:
+            raise ValueError("Choose background-mask OR edge-mask-report, not both")
+        mask_result = _bound_edge_background(args.edge_mask_report, source)
+    else:
+        mask_result = get_background_mask(args.input, source, backend=args.mask_backend,
+                                         quality=args.mask_quality, mask_path=args.background_mask)
     protection = load_mask(args.protected_mask, source.size) if args.protected_mask else None
     corrected, report, mask = select_profile_path(
         source, profile, strength=args.strength, path=args.path, mode=args.mode,
@@ -824,6 +851,7 @@ def _single_outputs(parser):
     parser.add_argument("--preview", help="对比预览，可用 JPEG")
     parser.add_argument("--mask-output", help="输出实际源图背景蒙版 PNG；默认 <output>.mask.png")
     parser.add_argument("--background-mask", help="输入背景蒙版，白色=背景；必须与转正后图像同尺寸")
+    parser.add_argument("--edge-mask-report", help="绑定原图的边缘精修报告；拒绝串图、损坏或 blocked 包")
     parser.add_argument("--protected-mask", help="输入保护蒙版，白色=完全不改，黑色=允许调整")
     _transfer_options(parser)
 
@@ -831,6 +859,8 @@ def _single_outputs(parser):
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="batch-color", description="参考追色实验工具；所有候选必须复核")
     commands = parser.add_subparsers(dest="command", required=True)
+    from batch_color.mask_edges_cli import register_parser
+    register_parser(commands)
     commands.add_parser("doctor", help="检查本机环境")
     profile = commands.add_parser("profile", help="创建可复算背景标准 .bcp（包含参考图和蒙版，不可公开上传）")
     profile.add_argument("--reference", required=True)
@@ -847,6 +877,7 @@ def build_parser() -> argparse.ArgumentParser:
     match.add_argument("--input", required=True)
     match.add_argument("--reference", required=True)
     match.add_argument("--reference-mask", help="参考图背景蒙版")
+    match.add_argument("--reference-edge-mask-report", help="绑定参考图的边缘精修报告")
     match.add_argument("--reference-mask-output", help="实际参考蒙版；默认 <output>.reference-mask.png")
     match.add_argument("--profile-name")
     match.add_argument("--profile-output", help="可复算标准 .bcp；默认 <output>.reference.bcp")
@@ -1039,12 +1070,14 @@ def build_parser() -> argparse.ArgumentParser:
 
 def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
+    from batch_color.mask_edges_cli import run_mask_refine
     handlers = {"doctor": lambda _: _doctor(), "profile": _create_profile,
                 "match": _match, "apply": _apply, "batch": _batch,
                 "verify-profile": _verify_profile, "sku-pilot": _sku_pilot,
                 "sku-init": _sku_init, "sku-review": _sku_review,
                 "fine-masks": _fine_masks, "validate-fine": _validate_fine,
-                "precision-match": _precision_match, "c1-analyse": _c1_analyse}
+                "precision-match": _precision_match, "c1-analyse": _c1_analyse,
+                "mask-refine": run_mask_refine}
     try:
         return handlers[args.command](args)
     except EXPECTED_ERRORS as error:

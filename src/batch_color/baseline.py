@@ -58,7 +58,7 @@ A0_BASELINE = BaselineContract(
 # Frozen A0 execution-closure identity.  This value changes only after the
 # output golden test proves that a safety/identity change preserved A0 pixels.
 A0_EXPECTED_CODE_FINGERPRINT = (
-    "79563f8e360b2ffd6cbfaced0870f82ecc14169e887b8cac3534d38cb6677e86"
+    "822ccb71fb84256a13106011083183bbc9c1b7cca0184d166b2f01bc93edfd21"
 )
 A0_EXPECTED_DEPENDENCIES = {"numpy": "2.3.5", "pillow": "12.3.0"}
 A0_EXPECTED_PERSON_HELPER_SHA256 = (
