@@ -9,7 +9,7 @@
 ![macOS Local](https://img.shields.io/badge/macOS-Local-000000?logo=apple&logoColor=white)
 ![ComfyUI](https://img.shields.io/badge/ComfyUI-Custom_Node-24A1C1)
 ![Python](https://img.shields.io/badge/Python-3.11%20%7C%203.12-3776AB?logo=python&logoColor=white)
-![Tests](https://img.shields.io/badge/local%20tests-258%20passed-2EA44F)
+![Tests](https://img.shields.io/badge/local%20tests-313%20passed-2EA44F)
 [![License](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 
 [解决的问题](#它解决什么问题) · [ComfyUI 工作流](#comfyui-工作流) · [工作原理](#核心原理) · [能力边界](#能力边界)
@@ -59,6 +59,12 @@ git clone https://github.com/x9c4gqtpv4-coder/ECHO.git
 
 可直接载入 [示例工作流](examples/ECHO_reference_match_workflow.json)，完整说明见 [ComfyUI 使用指南](docs/COMFYUI.md)。
 需要云端运行时，可使用 [RunningHub 四条并行接入路径](docs/RUNNINGHUB.md)。
+
+### 户外场景：成对取样追色（0.7.0，可选）
+
+户外的天空、树叶、地面占比不同，整张背景的平均色并不能代表曝光或冷暖。新增 **ECHO Paired Surface + ECHO Outdoor Match**：按已确认的同材质分别取样，再独立匹配背景和整个人物的亮度／颜色，服装跟随人物。支持保护区域、混合光冲突拒绝、色域压缩与内存预检。
+
+这条通路需要外部背景蒙版和明确的配对样本，**不会自动确认材质、恢复过曝细节，也不会替换旧工作流**。命令行为 `batch-color outdoor-match`。[完整用法与限制](docs/OUTDOOR_MATCH_0.7.0.md)。
 
 ## 核心原理
 
@@ -152,13 +158,14 @@ CLI 和 `ECHO Refine Mask` 节点接口已实现。详见 [使用方法](docs/MA
 
 ## 当前状态
 
-- 当前源码版本：`0.6.1`，不等于 Comfy Registry / RunningHub 已同步发布。
-- 公开源码隔离复测：**258 项通过，0 失败，0 跳过**（macOS ARM64 / Python 3.12.14；已安装 matting 依赖并编译原生 Vision 辅助程序）。不含未发布的 PS 实验测试。
-- 验证范围：原有追色回归、蒙版约束、稀疏求解与入口集成；测试通过不等于实际图片已获画质批准。
+- 当前源码版本：`0.7.0`，户外通路为待样片确认的可选能力；GitHub 源码更新不等于 Comfy Registry / RunningHub 已同步发布。
+- 本地公开功能范围复测：**313 项通过，0 失败，0 跳过**（macOS ARM64 / Python 3.12.14；原 258 项加户外 55 项）。不含未发布的 PS 实验测试。
+- 验证范围：原有追色与 A0 基线、蒙版约束、稀疏求解、户外受控反例、命令行和节点入口；没有用未提供的户外失败样片宣称真实画质验收。
 - 开源许可：[MIT License](LICENSE)
 
 更详细的技术内容：
 
+- [0.7.0 户外升级、使用与验证边界](docs/OUTDOOR_MATCH_0.7.0.md)
 - [系统逻辑图](docs/LOGIC_MINDMAP_0.5.3.md)
 - [源码交付与复现说明](docs/SOURCE_HANDOFF.md)
 - [升级与安全报告](docs/UPGRADE_REPORT_0.5.3_SAFETY_PLANNER.md)

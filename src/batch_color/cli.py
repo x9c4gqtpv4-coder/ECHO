@@ -861,6 +861,8 @@ def build_parser() -> argparse.ArgumentParser:
     commands = parser.add_subparsers(dest="command", required=True)
     from batch_color.mask_edges_cli import register_parser
     register_parser(commands)
+    from batch_color.outdoor_cli import register_parser as register_outdoor_parser
+    register_outdoor_parser(commands)
     commands.add_parser("doctor", help="检查本机环境")
     profile = commands.add_parser("profile", help="创建可复算背景标准 .bcp（包含参考图和蒙版，不可公开上传）")
     profile.add_argument("--reference", required=True)
@@ -1071,13 +1073,14 @@ def build_parser() -> argparse.ArgumentParser:
 def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
     from batch_color.mask_edges_cli import run_mask_refine
+    from batch_color.outdoor_cli import run_outdoor_match
     handlers = {"doctor": lambda _: _doctor(), "profile": _create_profile,
                 "match": _match, "apply": _apply, "batch": _batch,
                 "verify-profile": _verify_profile, "sku-pilot": _sku_pilot,
                 "sku-init": _sku_init, "sku-review": _sku_review,
                 "fine-masks": _fine_masks, "validate-fine": _validate_fine,
                 "precision-match": _precision_match, "c1-analyse": _c1_analyse,
-                "mask-refine": run_mask_refine}
+                "mask-refine": run_mask_refine, "outdoor-match": run_outdoor_match}
     try:
         return handlers[args.command](args)
     except EXPECTED_ERRORS as error:

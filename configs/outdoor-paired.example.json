@@ -1,0 +1,37 @@
+{
+  "schema_version": 1,
+  "regions": [
+    {
+      "name": "background",
+      "source_mask": "masks/source-background.png",
+      "reference_mask": "masks/reference-background.png",
+      "anchors": [
+        {
+          "name": "same-stone-surface",
+          "source_mask": "samples/source-stone.png",
+          "reference_mask": "samples/reference-stone.png",
+          "evidence": "user_paired_surface"
+        },
+        {
+          "name": "same-ground-surface",
+          "source_mask": "samples/source-ground.png",
+          "reference_mask": "samples/reference-ground.png",
+          "evidence": "user_paired_surface"
+        }
+      ]
+    },
+    {
+      "name": "person",
+      "source_mask": "masks/source-person.png",
+      "reference_mask": "masks/reference-person.png",
+      "anchors": [
+        {
+          "name": "same-approved-garment-material",
+          "source_mask": "samples/source-garment.png",
+          "reference_mask": "samples/reference-garment.png",
+          "evidence": "user_paired_surface"
+        }
+      ]
+    }
+  ]
+}
