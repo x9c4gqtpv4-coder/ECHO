@@ -77,7 +77,7 @@ def read_path(prompt,default=''):
     value=input(prompt).strip()
     if not value:return default
     # Terminal drag-and-drop escapes spaces; never evaluate the input as shell.
-    if Path(value).expanduser().exists():return value
+    if Path(value).expanduser().exists() or ('\\' not in value and value[0] not in "'\""):return value
     parts=shlex.split(value)
     if len(parts)!=1:raise ValueError('每次请只拖入一个文件或文件夹')
     return parts[0]

@@ -67,6 +67,8 @@ class ConsoleTests(unittest.TestCase):
             self.assertEqual(read_path(''),'/tmp/a b/image.png')
         with patch('builtins.input',return_value=''):
             self.assertEqual(read_path('',str(self.root)),str(self.root))
+        with patch('builtins.input',return_value=str(self.root/'new output folder')):
+            self.assertEqual(read_path(''),str(self.root/'new output folder'))
 
 
 if __name__=='__main__':unittest.main()
