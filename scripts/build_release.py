@@ -56,7 +56,7 @@ def main():
         subprocess.run([sys.executable,'-m','build','--wheel','--sdist','--no-isolation','--outdir',str(output)],cwd=source,check=True)
         if platform.system()!='Darwin':raise ValueError('Build the Mac terminal distribution on macOS')
         native=source/'native';native.mkdir()
-        subprocess.run(['xcrun','swiftc','-O','-parse-as-library','-target',platform.machine()+'-apple-macos11.0',
+        subprocess.run(['xcrun','swiftc','-O','-parse-as-library','-target',platform.machine()+'-apple-macos14.0',
                         str(source/'tools/person_mask/main.swift'),'-o',str(native/'batch-color-person-mask')],check=True)
         command=[sys.executable,'-m','PyInstaller','--noconfirm','--clean','--console','--onedir','--name','ECHO',
                  '--distpath',str(source/'frozen'),'--workpath',str(source/'freeze-work'),'--specpath',str(source),
