@@ -26,7 +26,7 @@ def public_path(name):
     if name in {'docs/UPGRADE_PLAN_SKIN_PRECISION_20261101.md','tests/test_photoshop.py',
                 'scripts/build_photoshop.py','scripts/repair_product_truth_edges.py',
                 'scripts/verify_photoshop_photo.py','scripts/start_photoshop_bridge.command'}:return False
-    if path.parts[0]=='assets':return name=='assets/readme-color-match-demo.jpg'
+    if path.parts[0]=='assets':return False
     return path.suffix.lower() in {'.py','.md','.txt','.toml','.json','.sh','.command','.bat','.swift','.example','.yml','.yaml'} or name in {'.gitignore','LICENSE'}
 
 
