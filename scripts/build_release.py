@@ -61,6 +61,7 @@ def main():
         command=[sys.executable,'-m','PyInstaller','--noconfirm','--clean','--console','--onedir','--name','ECHO',
                  '--distpath',str(source/'frozen'),'--workpath',str(source/'freeze-work'),'--specpath',str(source),
                  '--paths',str(source/'src'),'--add-binary',str(native/'batch-color-person-mask')+':native',
+                 '--add-data',str(source/'src/batch_color')+':batch_color',
                  '--copy-metadata','numpy','--copy-metadata','Pillow',
                  '--osx-bundle-identifier','org.echo.color.console']
         for module in ('tkinter','mediapipe','scipy','torch','transformers','cv2','pymatting','matplotlib'):
