@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "batch-color-standardizer"
-version = "0.7.0"
+version = "0.8.1"
 description = "ECHO: reference-guided color consistency for fashion SKU image sets"
 readme = "README.md"
 license = "MIT"
@@ -26,6 +26,7 @@ matting = [
 ]
 semantic = [
   "mediapipe==1.0.1",
+  "scipy>=1.13,<2",
 ]
 fine-semantic = [
   "torch>=2.5,<3",
@@ -35,6 +36,7 @@ fine-semantic = [
 
 [project.scripts]
 batch-color = "batch_color.cli:main"
+echo-color = "batch_color.console:main"
 
 [project.urls]
 Homepage = "https://github.com/x9c4gqtpv4-coder/ECHO"
@@ -43,6 +45,7 @@ Issues = "https://github.com/x9c4gqtpv4-coder/ECHO/issues"
 
 [tool.setuptools.packages.find]
 where = ["src"]
+exclude = ["batch_color.photoshop*"]
 
 [tool.comfy]
 PublisherId = "sysyou"

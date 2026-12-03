@@ -9,7 +9,7 @@
 ![macOS Local](https://img.shields.io/badge/macOS-Local-000000?logo=apple&logoColor=white)
 ![ComfyUI](https://img.shields.io/badge/ComfyUI-Custom_Node-24A1C1)
 ![Python](https://img.shields.io/badge/Python-3.11%20%7C%203.12-3776AB?logo=python&logoColor=white)
-![Tests](https://img.shields.io/badge/local%20tests-313%20passed-2EA44F)
+![Tests](https://img.shields.io/badge/tests-local%20regression-2EA44F)
 [![License](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 
 [解决的问题](#它解决什么问题) · [ComfyUI 工作流](#comfyui-工作流) · [工作原理](#核心原理) · [能力边界](#能力边界)
@@ -23,6 +23,12 @@
 ## 它解决什么问题
 
 一张参考图，统一整套 SKU。ECHO 分析不同图片的冷暖、曝光和颜色分布，批量向同一视觉标准校正，让不同动作、场景和生成流程的图片更容易成套。结果经过人工复核后再交付。
+
+## 下载使用
+
+到 [GitHub Releases](https://github.com/x9c4gqtpv4-coder/ECHO/releases) 下载 **ECHO-0.8.1-Mac-arm64.zip**，完整解压后双击 `Start-ECHO.command`，在终端里按提示拖入原图、参考和输出目录，即可处理。支持单张、同参考批量，以及每套 SKU 对应自己的指定场景。
+
+Mac 终端包内置 Python、依赖和 Vision 人物识别，接收方无需安装 Python 或 Xcode，不上传图片。当前构建用于 Apple 芯片 Mac；Intel Mac 可使用源码启动方式。详见 [三步使用说明](START_HERE.md)。
 
 ### 核心功能：精准参考追色
 
@@ -65,6 +71,10 @@ git clone https://github.com/x9c4gqtpv4-coder/ECHO.git
 户外的天空、树叶、地面占比不同，整张背景的平均色并不能代表曝光或冷暖。新增 **ECHO Paired Surface + ECHO Outdoor Match**：按已确认的同材质分别取样，再独立匹配背景和整个人物的亮度／颜色，服装跟随人物。支持保护区域、混合光冲突拒绝、色域压缩与内存预检。
 
 这条通路需要外部背景蒙版和明确的配对样本，**不会自动确认材质、恢复过曝细节，也不会替换旧工作流**。命令行为 `batch-color outdoor-match`。[完整用法与限制](docs/OUTDOOR_MATCH_0.7.0.md)。
+
+### 肤色与精细区域测试（0.8.0，可选）
+
+新增整套肤色色差报告、脸颈手部取样、受限肤色修正和原尺寸 16 位输出。背景独立调色，服装继续随整个人物调整；旧版默认逻辑保留。新能力通过 `sku-precision` 生成待确认结果，不能代替真实肤色标定或人工边缘验收。[用法与实际边界](docs/PRECISION_0.8.0.md)。
 
 ## 核心原理
 
@@ -158,7 +168,7 @@ CLI 和 `ECHO Refine Mask` 节点接口已实现。详见 [使用方法](docs/MA
 
 ## 当前状态
 
-- 当前源码版本：`0.7.0`，户外通路为待样片确认的可选能力；GitHub 源码更新不等于 Comfy Registry / RunningHub 已同步发布。
+- 当前源码版本：`0.8.1`，新增 Mac 终端启动和分发包；肤色与空间光色通路均为可选测试能力。GitHub 源码更新不等于 Comfy Registry / RunningHub 已同步发布。
 - 本地公开功能范围复测：**313 项通过，0 失败，0 跳过**（macOS ARM64 / Python 3.12.14；原 258 项加户外 55 项）。不含未发布的 PS 实验测试。
 - 验证范围：原有追色与 A0 基线、蒙版约束、稀疏求解、户外受控反例、命令行和节点入口；没有用未提供的户外失败样片宣称真实画质验收。
 - 开源许可：[MIT License](LICENSE)
