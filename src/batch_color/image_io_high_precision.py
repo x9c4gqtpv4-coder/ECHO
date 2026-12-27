@@ -74,10 +74,12 @@ def _png_chunks(data):
         kind = data[cursor+4:cursor+8]
         if n > _MAX_FILE or cursor+12+n > len(data):
             raise ValueError('Invalid PNG chunk length')
-        body = data[cursor+8:cursor+8+n]
+        body = memoryview(data)[cursor+8:cursor+8+n]
         crc = struct.unpack_from('>I', data, cursor+8+n)[0]
-        if zlib.crc32(kind+body) & 0xffffffff != crc:
+        if zlib.crc32(body, zlib.crc32(kind)) & 0xffffffff != crc:
             raise ValueError('PNG chunk CRC mismatch')
+        if kind == b'iCCP' and b'IDAT' in chunks:
+            raise ValueError('PNG colour profile must precede pixel data')
         if not chunks and kind != b'IHDR':
             raise ValueError('PNG must start with IHDR')
         if kind in {b'acTL', b'fcTL', b'fdAT'}:
@@ -111,6 +113,13 @@ def _png16(data, chunks):
     stride, bpp = w*channels*2, channels*2
     raw = _bounded_decompress(b''.join(chunks[b'IDAT']), (stride+1)*h)
     rows = np.frombuffer(raw, dtype=np.uint8).reshape(h, stride+1)
+    shape = (h, w) if channels == 1 else (h, w, channels)
+    if np.any(rows[:, 0] > 4):
+        raise ValueError('Invalid PNG scanline filter')
+    # ECHO writes filter 0. Its rows already contain verified pixel bytes,
+    # including the low bits. Do not inflate the same stream again in OpenCV.
+    if not np.any(rows[:, 0]):
+        return rows[:, 1:].view('>u2').reshape(shape).astype(np.uint16), kind
     # The optional installed decoder accelerates PNG filtering but must return
     # uint16 exact dimensions; the pure NumPy/Python fallback is always usable.
     try:
@@ -119,8 +128,7 @@ def _png16(data, chunks):
         cv2 = None
     if cv2 is not None:
         decoded = cv2.imdecode(np.frombuffer(data, np.uint8), cv2.IMREAD_UNCHANGED)
-        expected_shape = (h, w) if channels == 1 else (h, w, channels)
-        if decoded is not None and decoded.dtype == np.uint16 and decoded.shape == expected_shape:
+        if decoded is not None and decoded.dtype == np.uint16 and decoded.shape == shape:
             if channels >= 3:
                 decoded = decoded[..., [2, 1, 0, 3] if channels == 4 else [2, 1, 0]]
             return decoded, kind
@@ -146,9 +154,7 @@ def _png16(data, chunks):
         elif method != 0:
             raise ValueError('Invalid PNG scanline filter')
         decoded[i], previous = row, row
-    pixels = decoded.tobytes()
-    shape = (h, w) if channels == 1 else (h, w, channels)
-    return np.frombuffer(pixels, '>u2').reshape(shape).astype(np.uint16), kind
+    return decoded.view('>u2').reshape(shape).astype(np.uint16), kind
 
 
 def _orient(rgb, orientation):
@@ -251,7 +257,10 @@ def load_high_precision(path):
             })
         if depth != 16:
             raise ValueError('Only 8-bit or unsigned 16-bit inputs are supported')
-        orientation = int(opened.getexif().get(274, 1))
+        # Pillow's PNG getexif() inflates every scanline in search of late
+        # metadata. Only bypass this when we have already excluded such chunks.
+        plain_png = chunks is not None and chunks.keys() <= {b'IHDR', b'iCCP', b'IDAT', b'IEND'}
+        orientation = 1 if plain_png else int(opened.getexif().get(274, 1))
         icc = opened.info.get('icc_profile')
         warnings = []
         if icc:
@@ -287,7 +296,8 @@ def load_high_precision(path):
             pixels = np.repeat(pixels[..., None], 3, axis=-1)
         elif pixels.shape[-1] == 1:
             pixels = np.repeat(pixels, 3, axis=-1)
-        rgb = np.ascontiguousarray(_orient(pixels, orientation), dtype=np.float32)/65535.
+        rgb = np.ascontiguousarray(_orient(pixels, orientation), dtype=np.float32)
+        rgb /= 65535.
     return HighPrecisionImage(rgb, {
         'path': str(path), 'width': rgb.shape[1], 'height': rgb.shape[0],
         'original_format': original_format, 'original_bit_depth': 16,
@@ -311,7 +321,7 @@ def _write_png(path, pixels, depth, icc):
         handle.write(_PNG)
         _chunk(handle, b'IHDR', struct.pack('>IIBBBBB', width, height, depth, 2, 0, 0, 0))
         _chunk(handle, b'iCCP', b'sRGB\0\0'+zlib.compress(icc))
-        encoder = zlib.compressobj(6)
+        encoder = zlib.compressobj(3)
         for row in pixels:
             encoded = encoder.compress(b'\0'+row.astype('>u2' if depth == 16 else np.uint8).tobytes())
             if encoded:
@@ -362,7 +372,10 @@ def save_high_precision(rgb, path, *, bit_depth=16):
         raise FileExistsError(f'Output already exists: {path}')
     path.parent.mkdir(parents=True, exist_ok=True)
     maximum = (1 << bit_depth)-1
-    pixels = np.rint(values.astype(np.float64)*maximum).astype(np.uint16 if bit_depth == 16 else np.uint8)
+    pixels = np.empty(values.shape, dtype=np.uint16 if bit_depth == 16 else np.uint8)
+    for start in range(0, len(values), 128):
+        band = values[start:start+128].astype(np.float64)
+        np.rint(band * maximum, out=pixels[start:start+128], casting='unsafe')
     icc = _srgb_profile()
     descriptor, name = tempfile.mkstemp(prefix=f'.{path.stem}.', suffix=path.suffix, dir=path.parent)
     os.close(descriptor)
@@ -377,7 +390,8 @@ def save_high_precision(rgb, path, *, bit_depth=16):
         decoded = load_high_precision(staged)
         if (decoded.metadata['original_bit_depth'] != bit_depth
                 or decoded.rgb.shape != pixels.shape
-                or not np.array_equal(np.rint(decoded.rgb*maximum).astype(pixels.dtype), pixels)):
+                or any(not np.array_equal(np.rint(decoded.rgb[i:i+128]*maximum), pixels[i:i+128])
+                       for i in range(0, len(pixels), 128))):
             raise ValueError('Lossless output failed bit-depth/shape/pixel verification')
         with staged.open('rb') as handle:
             os.fsync(handle.fileno())

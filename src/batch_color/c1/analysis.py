@@ -230,16 +230,6 @@ def _xyz_and_chromaticity(linear_rgb: np.ndarray) -> tuple[np.ndarray, np.ndarra
     return xy[valid & uv_valid], uv[valid & uv_valid], valid & uv_valid
 
 
-def _mccamy_cct(xy: np.ndarray) -> float | None:
-    x_value, y_value = map(float, xy)
-    denominator = y_value - 0.1858
-    if abs(denominator) < 1.0e-7:
-        return None
-    n = (x_value - 0.3320) / denominator
-    cct = -449.0 * n**3 + 3525.0 * n**2 - 6823.3 * n + 5520.33
-    if not np.isfinite(cct) or not 1667.0 <= cct <= 25000.0:
-        return None
-    return float(cct)
 
 
 def _whitepoint_estimate(evidence: _PreparedEvidence, *, explicit: bool) -> dict[str, object] | None:

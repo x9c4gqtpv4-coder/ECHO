@@ -3,7 +3,7 @@ import struct
 import unittest
 import zlib
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import numpy as np
 from PIL import Image, ImageCms, ImageOps
@@ -29,6 +29,31 @@ class HighPrecisionIOTests(unittest.TestCase):
         self.assertTrue(decoded.metadata['icc_sha256'])
         with Image.open(path) as opened:
             self.assertTrue(opened.info['icc_profile'])
+
+    def test_generated_png16_inflates_only_once_and_still_checks_exact_stream(self):
+        from batch_color.image_io_high_precision import _png16
+        rgb = np.random.default_rng(81).random((291, 31, 3))
+        path = self.root/'single.png'
+        backend = Mock()
+        backend.imdecode.side_effect = AssertionError('redundant OpenCV decode')
+        with (patch.dict('sys.modules', {'cv2':backend}),
+              patch('PIL.PngImagePlugin.PngImageFile.load', side_effect=AssertionError('redundant Pillow decode'))):
+            save_high_precision(rgb,path)
+            decoded = load_high_precision(path)
+        np.testing.assert_array_equal(np.rint(decoded.rgb*65535),np.rint(rgb*65535))
+        for stream in (zlib.compress(bytes(7))+b'unused', zlib.compress(bytes([5])+bytes(6))):
+            chunks = {b'IHDR':[struct.pack('>IIBBBBB',1,1,16,2,0,0,0)],b'IDAT':[stream]}
+            with self.assertRaises(ValueError):
+                _png16(b'',chunks)
+
+    def test_png16_metadata_keeps_exif_orientation(self):
+        path = self.root/'oriented.png'
+        pixels = np.arange(5*8*3,dtype=np.uint16).reshape(5,8,3)
+        exif = Image.Exif(); exif[274] = 6
+        self.png16_fixture(path,pixels,2,[(b'eXIf',exif.tobytes()[6:])])
+        decoded = load_high_precision(path)
+        self.assertEqual(decoded.metadata['original_orientation'],6)
+        np.testing.assert_array_equal(np.rint(decoded.rgb*65535),np.rot90(pixels,-1))
 
     def test_true_rgb16_tiff_roundtrip_and_orientation(self):
         u16 = np.arange(12*20*3, dtype=np.uint16).reshape(12, 20, 3) + 31000

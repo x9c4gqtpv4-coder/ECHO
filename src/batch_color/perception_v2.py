@@ -1,7 +1,7 @@
 """Opt-in region evidence and constrained original-resolution edge refinement.
 
 The stable A0 does not import this module. Semantic confidence selects support;
-it never becomes colour opacity. Guided boundary estimates are not optical
+it never becomes colour opacity. Boundary estimates are not optical
 matting truth. Every result remains a candidate requiring review.
 """
 from __future__ import annotations
@@ -14,6 +14,8 @@ import subprocess
 import numpy as np
 from PIL import Image, ImageDraw
 
+from .edge_detail import refine_person_alpha
+from .foreground import person_proposal
 from .image_io import make_proxy
 from .mask_edges import checked_alpha, checked_rgb
 from .masking import vision_person_mask
@@ -50,53 +52,28 @@ def _ndimage():
 
 
 def refine_person_boundary(rgb, prior, *, radius=8, epsilon=.0004):
-    """Guided estimate confined to a narrow band; known exterior stays exact.
-
-    Uses original-resolution image detail and two box-filter passes. This is a
-    fast proposal, not closed-form matting or a proof of semantic alignment.
-    """
+    """Compatibility entry for normalized callers. Preserve a strict edit band."""
     rgb = checked_rgb(rgb)
     prior = checked_alpha(prior, rgb.shape[:2], "person prior")
     if type(radius) is not int or not 1 <= radius <= 32:
         raise ValueError("radius must be an integer in 1..32")
     if not isinstance(epsilon, (float, int)) or not np.isfinite(epsilon) or not 1e-6 <= epsilon <= .01:
         raise ValueError("epsilon must be in 1e-6..0.01")
-    if prior.size > 32_000_000:
-        raise ValueError("Perception exceeds the 32 megapixel admission limit")
     nd = _ndimage()
     hard = prior >= .5
-    hi = nd.maximum_filter(hard, size=2 * radius + 1, mode="nearest")
-    lo = nd.minimum_filter(hard, size=2 * radius + 1, mode="nearest")
-    unknown = (hi != lo) | ((prior > .01) & (prior < .99))
-    result = prior.copy()
-    # Strips include both filter halos, so output does not depend on tile seams.
     size = 2 * radius + 1
-    for y0 in range(0, prior.shape[0], 256):
-        y1 = min(y0 + 256, prior.shape[0])
-        if not np.any(unknown[y0:y1]):
-            continue
-        a0, a1 = max(0, y0 - 2 * radius), min(prior.shape[0], y1 + 2 * radius)
-        guide = np.sum(rgb[a0:a1] * np.array([.2126, .7152, .0722], np.float32), axis=2)
-        p = prior[a0:a1]
-        mean_i = nd.uniform_filter(guide, size=size, mode="nearest")
-        mean_p = nd.uniform_filter(p, size=size, mode="nearest")
-        covariance = nd.uniform_filter(guide * p, size=size, mode="nearest") - mean_i * mean_p
-        variance = np.maximum(0, nd.uniform_filter(guide * guide, size=size, mode="nearest") - mean_i * mean_i)
-        slope = covariance / (variance + epsilon)
-        intercept = mean_p - slope * mean_i
-        q = nd.uniform_filter(slope, size=size, mode="nearest") * guide + nd.uniform_filter(intercept, size=size, mode="nearest")
-        q = np.clip(q[y0-a0:y1-a0], 0, 1)
-        # Limit how far a weak segmentation can move from its original proposal.
-        q = np.clip(q, np.maximum(0, prior[y0:y1] - .4), np.minimum(1, prior[y0:y1] + .4))
-        result[y0:y1] = np.where(unknown[y0:y1], q, prior[y0:y1])
-    return result, {
-        "method": "constrained_original_resolution_guided_boundary",
-        "physical_alpha_verified": False, "semantic_alignment_verified": False,
-        "unknown_pixels": int(unknown.sum()),
-        "known_pixels_changed": int(np.count_nonzero(result[~unknown] != prior[~unknown])),
-        "max_proposal_change": float(np.max(np.abs(result-prior))),
-        "radius": radius, "epsilon": epsilon,
-    }
+    unknown = nd.maximum_filter(hard, size=size) != nd.minimum_filter(hard, size=size)
+    unknown |= (prior > .01) & (prior < .99)
+    result, report = refine_person_alpha(np.rint(rgb * 255).astype(np.uint8), prior,
+                                         radius=max(4, radius))
+    result[~unknown] = prior[~unknown]
+    if epsilon > .0004:
+        result = prior + (.0004 / epsilon) * (result - prior)
+    report.update(semantic_alignment_verified=False, unknown_pixels=int(unknown.sum()),
+                  known_pixels_changed=int(np.count_nonzero(result[~unknown] != prior[~unknown])),
+                  max_proposal_change=float(np.max(np.abs(result-prior))),
+                  changed_pixels=int(np.count_nonzero(result != prior)), epsilon=epsilon)
+    return result, report
 
 
 def _authorized(probability, competing, person, protected):
@@ -115,6 +92,19 @@ def _authorized(probability, competing, person, protected):
     # Edge feather is geometric. Confidence variation inside support disappears.
     distance = nd.distance_transform_edt(support)
     return np.minimum(distance / 2., 1.).astype(np.float32)
+
+
+def _outline_support(support, probability, competing, person, protected):
+    """Only extend existing cloth/hair evidence to a nearby mixed silhouette."""
+    if not np.any(support):
+        return support
+    candidates = ((person < .8) & (probability >= .35) &
+                  (probability - competing >= .08) & ~protected)
+    if not np.any(candidates):
+        return support
+    # Neighbouring support is categorical. Full-size coverage supplies opacity.
+    nearby = _ndimage().maximum_filter(support, size=7)
+    return np.where(candidates, nearby, support)
 
 
 def _validate_pose(pose):
@@ -232,8 +222,9 @@ def analyze_regions(image, image_path=None, *, max_edge=1024, evidence=None,
     else:
         person = None
         try:
-            person = np.asarray(vision_person_mask(path, canonical_image=image), np.float32) / 255.
-            identity["person_backend"] = "apple_vision_accurate"
+            mask, backend = person_proposal(image, path, fallback=vision_person_mask)
+            person = np.asarray(mask, np.float32) / 255.
+            identity["person_backend"] = backend
         except (FileNotFoundError, RuntimeError, OSError, subprocess.SubprocessError):
             warnings.append("person_native_unavailable")
         try:
@@ -260,9 +251,8 @@ def analyze_regions(image, image_path=None, *, max_edge=1024, evidence=None,
     _validate_pose(pose)
     person = checked_alpha(person, shape, "person coverage")
     original_person = person
-    if refine_edges and np.any((person > 0) & (person < 1)):
-        person, edge_report = refine_person_boundary(np.asarray(image, np.float32) / 255., person,
-                                                   radius=max(2, min(16, round(max(image.size) / 500))))
+    if refine_edges and evidence is None and person.max() > 0 and person.min() < 1:
+        person, edge_report = refine_person_alpha(image, person)
     else:
         edge_report = {"method": "unchanged_coverage", "physical_alpha_verified": False,
                        "known_pixels_changed": 0}
@@ -283,13 +273,19 @@ def analyze_regions(image, image_path=None, *, max_edge=1024, evidence=None,
         # Face and exposed body skin are one family, not conflicting classes.
         if name in {"face_skin", "body_skin"}:
             competing = np.maximum.reduce([classes[k] for k in ("garment", "hair", "accessories")])
-        authorized[name] = _authorized(classes[name], competing, person_proxy, protected)
+        support = _authorized(classes[name], competing, person_proxy, protected)
+        if refine_edges and evidence is None and name in {"hair", "garment"}:
+            support = _outline_support(support, classes[name], competing, person_proxy, protected)
+        authorized[name] = support
     masks = {"person": person, "background": (1-person).astype(np.float32),
              "protected_features": full_protected}
     for name, support in authorized.items():
         # Authorization is upsampled as a support, not as parser confidence.
         full = _resize(support, image.size)
-        full *= (person >= .8)
+        if name in {"hair", "garment"}:
+            np.minimum(full, person, out=full)
+        else:
+            full *= (person >= .8)
         if name in {"face_skin", "body_skin"}:
             full[full_protected > 0] = 0
         masks[name] = full.astype(np.float32)

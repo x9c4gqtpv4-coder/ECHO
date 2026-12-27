@@ -185,10 +185,22 @@ class PrecisionPipelineTests(unittest.TestCase):
             self.assertEqual(file_hash(action), self.initial_hashes[action])
 
     def test_complete_sku_exports_bound_16bit_candidates_and_observe_is_exact_base(self):
+        from batch_color import precision_pipeline as engine
         # Invalid, unrelated products prove the scan only consumes named inputs.
         (self.source_dir / '服装产品.png').write_bytes(b'not an image')
         (self.source_dir / '其他图片.jpg').write_bytes(b'not an image')
-        summary = self.run_pipeline()
+        with (patch.object(engine,'render_base',wraps=engine.render_base) as render,
+              patch.object(engine,'save_high_precision',wraps=engine.save_high_precision) as save,
+              patch.object(engine,'_verify_inputs',wraps=engine._verify_inputs) as verify,
+              patch.object(engine,'choose_anchor',return_value=(1,[]))):
+            summary = self.run_pipeline()
+        self.assertEqual(render.call_count,len(self.actions))
+        self.assertEqual(save.call_count,len(self.actions))
+        checks=[set(call.args[0]) for call in verify.call_args_list]
+        self.assertEqual(checks[-1],{str(p) for p in self.initial_hashes})
+        self.assertTrue(all(len(batch)<len(self.initial_hashes) for batch in checks[:-1]))
+        self.assertEqual(summary['skin_anchor'],self.actions[1].name)
+        self.assertEqual([item['input'] for item in summary['items']],[str(p) for p in self.actions])
         self.assertEqual(summary['count'], 2)
         self.assertEqual(summary['skin_policy'], 'observe')
         self.assertEqual(summary['skin_residual_applied_count'], 0)
@@ -214,7 +226,11 @@ class PrecisionPipelineTests(unittest.TestCase):
             self.assertEqual(report['export_verification']['sha256'], file_hash(output))
             self.assertEqual(report['export_verification']['bit_depth'], 16)
             candidate = load_high_precision(output)
-            base = load_high_precision(self.destination / 'base_comparison' / (action.stem + '.png'))
+            base_path = self.destination / 'base_comparison' / (action.stem + '.png')
+            self.assertFalse(base_path.samefile(output))
+            self.assertEqual(file_hash(output),file_hash(base_path))
+            self.assertEqual(report['base_export_verification']['verification'],'sha256_match_to_reopened_candidate')
+            base = load_high_precision(base_path)
             self.assertEqual(candidate.rgb.shape, (256, 256, 3))
             self.assertEqual(candidate.metadata['original_bit_depth'], 16)
             np.testing.assert_array_equal(candidate.rgb, base.rgb)
@@ -223,6 +239,26 @@ class PrecisionPipelineTests(unittest.TestCase):
             self.assertEqual(report['native_protection']['protected_residual_changed_pixels'], 0)
             self.assertEqual(report['native_protection']['outside_skin_residual_changed_pixels'], 0)
             self.assertGreater(np.max(np.abs(candidate.rgb - load_high_precision(action).rgb)), .0001)
+        self.assert_inputs_unchanged()
+
+    def test_changed_skin_residual_retains_distinct_verified_base(self):
+        summary=self.run_pipeline(skin_policy='same_sku_candidate')
+        self.assertEqual(summary['skin_residual_applied_count'],1)
+        item=next(i for i in summary['items'] if i['skin_residual_applied'])
+        name=Path(item['input']).stem
+        report=json.loads((self.destination/'reports'/f'{name}.json').read_text())
+        self.assertTrue(report['base_export_verification']['reopened'])
+        candidate=load_high_precision(self.destination/item['output'])
+        base=load_high_precision(self.destination/report['base_export_verification']['path'])
+        self.assertFalse(np.array_equal(candidate.rgb,base.rgb))
+
+    def test_corrupt_verified_copy_blocks_publication(self):
+        def truncate(src,dst,**kwargs):
+            dst.write(src.read(10))
+        with patch('batch_color.precision_pipeline.shutil.copyfileobj',side_effect=truncate):
+            with self.assertRaisesRegex(RuntimeError,'copy failed verification'):
+                self.run_pipeline()
+        self.assert_no_publication()
         self.assert_inputs_unchanged()
 
     def test_second_candidate_failure_publishes_nothing_from_the_sku(self):

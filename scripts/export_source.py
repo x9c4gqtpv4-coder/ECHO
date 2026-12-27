@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import argparse
+import getpass
 import hashlib
 import json
 import stat
@@ -11,20 +12,35 @@ import zipfile
 from datetime import datetime, timezone
 from pathlib import Path, PurePosixPath
 
+if __package__:
+    from .build_release import MAC_FILES, NATIVE_FILES, public_path
+else:
+    from build_release import MAC_FILES, NATIVE_FILES, public_path
 
-ROOT_FILES = {".gitignore", "LICENSE", "README.md", "pyproject.toml", "requirements-tested.txt"}
+
+ROOT_FILES = {".gitignore", "LICENSE", "README.md", "START_HERE.md", "Start-ECHO.command", "pyproject.toml", "requirements.txt", "requirements-tested.txt", "__init__.py"}
 EXTENSIONS = {
     "src": {".py"}, "tests": {".py"}, "scripts": {".py", ".sh"},
     "configs": {".json", ".md"}, "docs": {".md", ".txt"},
     ".github": {".yml", ".yaml"}, "ci": {".example"},
+    "desktop": {".py"}, "comfyui_echo": {".py"},
+}
+SOURCE_ADDITIONS = {
+    "scripts/benchmark_edge_matrix.py",
+    *(f"docs/FAST_{version}.md" for version in ("0.9.0", "0.10.0", "0.11.0", "0.12.0")),
+    *(f"tests/test_{name}.py" for name in (
+        "benchmark_edge_matrix", "edge_detail", "edge_detail_v2", "edge_mix",
+        "fast_batch", "fast_edge", "fast_png", "fast_render", "foreground",
+        "set_guard", "intake12", "garment_match", "upgrade12", "delivery_integrity",
+    )),
 }
 
 
 def is_source_path(name: str) -> bool:
     path = PurePosixPath(name)
-    if path.is_absolute() or ".." in path.parts or "__pycache__" in path.parts:
+    if path.is_absolute() or ".." in path.parts or "__pycache__" in path.parts or not public_path(name):
         return False
-    if name in ROOT_FILES or name in {
+    if name in ROOT_FILES or name in NATIVE_FILES or name in {
         "tools/person_mask/main.swift",
         "tools/face_mask/main.swift",
         "tools/pose_evidence/main.swift",
@@ -39,9 +55,11 @@ def is_source_path(name: str) -> bool:
 def export_source(root: Path, destination: Path) -> dict:
     root = root.resolve()
     raw = subprocess.check_output(
-        ["git", "ls-files", "--cached", "--others", "--exclude-standard", "-z"], cwd=root
+        ["git", "ls-files", "--cached", "-z"], cwd=root
     )
-    names = sorted({n.decode("utf-8") for n in raw.split(b"\0") if n and is_source_path(n.decode("utf-8"))})
+    selected = {name.decode("utf-8") for name in raw.split(b"\0") if name}
+    selected.update(name for name in MAC_FILES | SOURCE_ADDITIONS if (root / name).is_file())
+    names = sorted(name for name in selected if is_source_path(name))
     files = []
     contents = {}
     for name in names:
@@ -50,13 +68,27 @@ def export_source(root: Path, destination: Path) -> dict:
             raise ValueError(f"Refusing symlink or out-of-root source: {name}")
         data = path.read_bytes()
         data.decode("utf-8")  # Every shipped file must be readable text.
+        private_markers = {
+            str(Path.home()).encode(),
+            ("/Users/" + getpass.getuser() + "/").encode(),
+            str(root).encode(),
+        }
+        if any(marker in data for marker in private_markers if len(marker) > 1):
+            raise ValueError(f"Refusing source with local private paths: {name}")
         mode = 0o755 if path.stat().st_mode & stat.S_IXUSR else 0o644
         files.append({"path": name, "sha256": hashlib.sha256(data).hexdigest(), "bytes": len(data), "mode": oct(mode)})
         contents[name] = data
     required = {
         "LICENSE",
+        "README.md",
         "src/batch_color/transfer.py",
         "src/batch_color/sku_pipeline.py",
+        "src/batch_color/fast_batch.py",
+        "src/batch_color/foreground.py",
+        "src/batch_color/edge_detail.py",
+        "Start-ECHO.command",
+        "desktop/mac_console.py",
+        *NATIVE_FILES,
         "tools/person_mask/main.swift",
         "tools/face_mask/main.swift",
         "tools/pose_evidence/main.swift",
@@ -68,29 +100,7 @@ def export_source(root: Path, destination: Path) -> dict:
     if not required.issubset(contents):
         raise ValueError("Required source or report is missing")
     version = tomllib.loads(contents["pyproject.toml"].decode("utf-8"))["project"]["version"]
-    primary_report = "docs/UPGRADE_REPORT_0.5.3_SAFETY_PLANNER.md"
-    if primary_report not in contents:
-        primary_report = "docs/UPGRADE_REPORT_0.5.2_C1_OBSERVER.md"
-    if primary_report not in contents:
-        primary_report = "docs/UPGRADE_REPORT_0.5.1_VALIDATION_READINESS.md"
-    if primary_report not in contents:
-        primary_report = "docs/UPGRADE_REPORT_0.5.0_FINE_PRECISION.md"
-    if primary_report not in contents:
-        primary_report = "docs/UPGRADE_REPORT_0.4.2_2026-08-31.md"
-    if primary_report not in contents:
-        primary_report = "docs/UPGRADE_REPORT_0.4.1_2026-08-30.md"
-    if primary_report not in contents:
-        primary_report = "docs/CURRENT_SOURCE_STATUS_0.4.0a2_2026-08-30.md"
-    if primary_report not in contents:
-        primary_report = "docs/CURRENT_SOURCE_STATUS_0.4.0a1_2026-08-30.md"
-    if primary_report not in contents:
-        primary_report = "docs/UPGRADE_REPORT_0.3.2_2026-08-27.md"
-    if primary_report not in contents:
-        primary_report = "docs/REPAIR_REPORT_0.3.1_2026-08-27.md"
-    if primary_report not in contents:
-        primary_report = "docs/REPAIR_REPORT_2026-08-27.md"
-    if primary_report not in contents:
-        primary_report = "docs/TECHNICAL_REPORT_2026-08-27.md"
+    primary_report = next(name for name in (f"docs/FAST_{version}.md", "README.md") if name in contents)
     manifest = {
         "schema": 1,
         "created_utc": datetime.now(timezone.utc).isoformat(),
@@ -110,7 +120,7 @@ def export_source(root: Path, destination: Path) -> dict:
     listing = [f"完整源码合集：{version} 实验版及诊断工具。所有候选必须人工复核，未提供自动批准。\n"]
     for item in files:
         name = item["path"]
-        if Path(name).suffix in {".py", ".swift", ".sh", ".toml", ".json", ".txt"} or name == ".gitignore":
+        if Path(name).suffix in {".py", ".c", ".swift", ".sh", ".command", ".toml", ".json", ".txt"} or name == ".gitignore":
             listing.append(f"\n{'=' * 72}\nFILE: {name}\nSHA256: {item['sha256']}\n{'=' * 72}\n")
             listing.append(contents[name].decode("utf-8"))
             listing.append("\n")

@@ -65,11 +65,11 @@ def _git_identity(root: Path | None) -> dict[str, object]:
         return {"commit": None, "working_tree_has_changes": None}
     try:
         commit = subprocess.check_output(
-            ["git", "rev-parse", "HEAD"], cwd=root, text=True, stderr=subprocess.DEVNULL
+            ["git", "rev-parse", "HEAD"], cwd=root, text=True, stderr=subprocess.DEVNULL, timeout=2
         ).strip()
         dirty = bool(
             subprocess.check_output(
-                ["git", "status", "--porcelain"],
+                ["git", "status", "--porcelain"], timeout=2,
                 cwd=root,
                 stderr=subprocess.DEVNULL,
             )

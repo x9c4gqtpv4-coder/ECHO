@@ -23,6 +23,7 @@ from batch_color.workflow import (
     create_sku_profile,
     load_sku_profile,
     review_sku_output,
+    seal_sku_output,
     verify_region_target_evidence,
 )
 
@@ -187,6 +188,7 @@ class ReviewWorkflowTests(unittest.TestCase):
             },
         )
         atomic_json(root / "review-status.json", {"status": "candidate", "accepted": False})
+        seal_sku_output(root)
         return root, output
 
     def test_approval_is_hash_bound_and_redacted(self):
@@ -235,13 +237,13 @@ class ReviewWorkflowTests(unittest.TestCase):
             root, output = self._package(Path(directory), "red")
             import batch_color.workflow as workflow
 
-            original_copytree = workflow.shutil.copytree
+            original_copy2 = workflow.shutil.copy2
 
-            def racing_copytree(source, destination, *args, **kwargs):
+            def racing_copy2(source, destination, *args, **kwargs):
                 Image.new("RGB", (24, 24), "blue").save(output)
-                return original_copytree(source, destination, *args, **kwargs)
+                return original_copy2(source, destination, *args, **kwargs)
 
-            with patch("batch_color.workflow.shutil.copytree", racing_copytree):
+            with patch("batch_color.workflow.shutil.copy2", racing_copy2):
                 with self.assertRaises(RuntimeError):
                     review_sku_output(
                         root,

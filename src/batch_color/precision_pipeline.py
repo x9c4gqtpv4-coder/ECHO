@@ -9,21 +9,20 @@ from __future__ import annotations
 
 from dataclasses import asdict
 from datetime import datetime, timezone
-import ctypes
 import gc
 from importlib import metadata
 import json
 import os
 from pathlib import Path
-import platform
-import re
 import shutil
 import tempfile
 import time
+import zipfile
 
 import numpy as np
 from PIL import Image
 
+from .batch_paths import _component, _inputs, _no_symlinks, _publish_directory, _verify_inputs
 from .baseline import A0_BASELINE, A0_EXPECTED_CODE_FINGERPRINT
 from .color_metrics import measure_region_pair
 from .image_io_high_precision import load_high_precision, save_high_precision
@@ -41,75 +40,18 @@ from .sku_pipeline import (
 PARTS = ('face_skin', 'forehead', 'left_cheek', 'right_cheek', 'neck', 'arms', 'hands')
 MASKS = ('person', 'background', 'skin', 'garment', 'hair', 'accessories',
          'body_skin', 'unknown_person', 'protected_features', *PARTS)
+PREVIEW_PARTS = ('face_skin', 'neck', 'hands')
+RENDER_MASKS = ('person', 'skin', 'protected_features', *PARTS)
 POLICIES = ('observe', 'same_sku_candidate')
 
 
-def _component(value, label):
-    if (not isinstance(value, str) or not value.strip() or value in {'.', '..'}
-            or any(c in value for c in '/\\\x00') or any(ord(c)<32 for c in value)):
-        raise ValueError(f'{label} must be a single nonempty directory name')
-    return value
-
-
-def _no_symlinks(path):
-    if any(p.is_symlink() for p in (path, *path.parents)):
-        raise ValueError(f'Symlinks are not allowed for precision run paths: {path}')
-
-
-def _publish_directory(staging, final):
-    """Atomic directory publication with kernel-enforced no-replacement."""
-    _no_symlinks(final)
-    if os.name=='nt':
-        # Windows rename fails when destination exists (unlike POSIX rename).
-        os.rename(staging,final)
-        return
-    library=ctypes.CDLL(None,use_errno=True)
-    source=os.fsencode(staging);destination=os.fsencode(final)
-    if platform.system()=='Darwin':
-        rename=library.renamex_np
-        rename.argtypes=[ctypes.c_char_p,ctypes.c_char_p,ctypes.c_uint]
-        rename.restype=ctypes.c_int
-        result=rename(source,destination,4)  # RENAME_EXCL from sys/stdio.h
-    elif platform.system()=='Linux' and hasattr(library,'renameat2'):
-        rename=library.renameat2
-        rename.argtypes=[ctypes.c_int,ctypes.c_char_p,ctypes.c_int,ctypes.c_char_p,ctypes.c_uint]
-        rename.restype=ctypes.c_int
-        result=rename(-100,source,-100,destination,1)  # AT_FDCWD, RENAME_NOREPLACE
-    else:
-        raise RuntimeError('This platform lacks atomic no-replace directory publication')
-    if result:
-        code=ctypes.get_errno()
-        raise OSError(code,os.strerror(code),str(final))
-
-
-def _inputs(dataset_root, sku):
-    root=Path(dataset_root).absolute(); _no_symlinks(root);root=root.resolve()
-    folder=root/_component(sku, 'SKU'); _no_symlinks(folder)
-    if not folder.is_dir(): raise ValueError('SKU directory does not exist')
-    images=[p for p in folder.iterdir() if p.suffix.lower() in {'.jpg','.jpeg','.png','.tif','.tiff'}]
-    refs=[p for p in images if p.stem.startswith('指定场景')]
-    targets=sorted((p for p in images if p.stem.startswith('成品动作')),
-                   key=lambda p:[int(v) if v.isdigit() else v for v in re.split(r'(\d+)',p.name)])
-    if len(refs)!=1 or not targets: raise ValueError('Need exactly one 指定场景 image and at least one 成品动作 image')
-    if len(targets)>30: raise ValueError('A precision SKU run admits at most 30 images')
-    if len({p.stem.casefold() for p in targets})!=len(targets):
-        raise ValueError('Target stems collide after output extension normalization')
-    for p in [refs[0],*targets]:
-        _no_symlinks(p)
-        if not p.is_file(): raise ValueError('Inputs must be regular image files')
-        if getattr(p.stat(),'st_flags',0)&0x40000000:
-            raise ValueError(f'Download iCloud placeholder before processing: {p.name}')
-    return folder,refs[0],targets
-
-
-def _verify_inputs(hashes):
-    for name,digest in hashes.items():
-        _no_symlinks(Path(name))
-        if file_hash(name)!=digest: raise RuntimeError('An input changed; refusing to publish the SKU')
+def _proxy_shape(shape, edge):
+    h,w=shape[:2];scale=min(1.,edge/max(h,w))
+    return max(2,round(h*scale)),max(2,round(w*scale))
 
 
 def _proxy(rgb, edge):
-    h,w=rgb.shape[:2];scale=min(1.,edge/max(h,w));size=(max(2,round(w*scale)),max(2,round(h*scale)))
+    h,w=rgb.shape[:2];size=_proxy_shape(rgb.shape,edge)[::-1]
     if size==(w,h):return rgb.copy()
     # Area averages cannot invent the overshoot extrema of a sharpening kernel.
     return np.clip(np.stack([np.asarray(Image.fromarray(rgb[...,i]).resize(size,Image.Resampling.BOX))
@@ -124,7 +66,7 @@ def _u8(rgb):
     return Image.fromarray(np.rint(np.clip(rgb,0,1)*255).astype(np.uint8))
 
 
-def _perceive(rgb,path,destination,analysis_edge):
+def _perceive(rgb,path,destination,analysis_edge,expected_hash):
     result=analyze_regions(_u8(rgb),image_path=path,max_edge=min(analysis_edge,1536))
     if result.diagnostics.get('quality_status')=='blocked':raise ValueError(f'Perception blocked: {path.name}')
     if not set(MASKS).issubset(result.masks):raise ValueError('Incomplete perception result')
@@ -134,33 +76,56 @@ def _perceive(rgb,path,destination,analysis_edge):
     # A run-local, hash-bound cache avoids inference during the render pass.
     # Quantized alpha is 16-bit; image pixels never pass through this cache.
     destination.mkdir(parents=True,exist_ok=False)
-    encoded={k:np.rint(m*65535).astype(np.uint16) for k,m in masks.items()}
-    np.savez_compressed(destination/'regions.npz',**encoded)
-    binding={'schema':1,'input_sha256':file_hash(path),'shape':list(rgb.shape[:2]),
+    # Stream one layer at a time into a standard NPZ archive. Retain only
+    # the coverage needed for statistics and planning in this pass.
+    analysis={}
+    with zipfile.ZipFile(destination/'regions.npz','x',zipfile.ZIP_DEFLATED,compresslevel=1) as archive:
+        for name,mask in masks.items():
+            encoded=np.rint(mask*65535).astype(np.uint16)
+            with archive.open(name+'.npy','w') as stream:
+                np.lib.format.write_array(stream,encoded,allow_pickle=False)
+            if name=='person' or name in PREVIEW_PARTS:
+                analysis[name]=encoded.astype(np.float32)/65535
+    _verify_inputs({str(path):expected_hash})
+    binding={'schema':1,'input_sha256':expected_hash,'shape':list(rgb.shape[:2]),
              'archive_sha256':file_hash(destination/'regions.npz'),
              'diagnostics':result.diagnostics,'cache_scope':'this_versioned_run_only',
              'mask_precision_bits':16}
     atomic_json(destination/'binding.json',binding)
     # Immediately use the exact serialized coverage for stats and rendering.
-    masks={k:a.astype(np.float32)/65535 for k,a in encoded.items()}
-    masks['background']=1-masks['person']
-    return masks,binding
+    analysis['background']=1-analysis['person']
+    return analysis,binding
 
 
-def _read_masks(destination,input_hash,shape):
+def _read_masks(destination,input_hash,shape,proxy_shape):
     binding=json.loads((destination/'binding.json').read_text())
     if (binding['input_sha256']!=input_hash or binding['shape']!=list(shape)
             or binding['archive_sha256']!=file_hash(destination/'regions.npz')):
         raise ValueError('Mask cache identity mismatch')
     with np.load(destination/'regions.npz',allow_pickle=False) as z:
-        if set(z.files)!=set(MASKS):raise ValueError('Unexpected cached masks')
+        if len(z.files)!=len(MASKS) or set(z.files)!=set(MASKS):raise ValueError('Unexpected cached masks')
         masks={}
         for name in MASKS:
             a=z[name]
             if a.dtype!=np.uint16 or a.shape!=tuple(shape):raise ValueError('Malformed cached mask')
-            masks[name]=a.astype(np.float32)/65535
+            if name in RENDER_MASKS:
+                layer=a.astype(np.float32)/65535
+                # These seven masks only select measurement pixels. Keep
+                # skin/protection and the two render regions at native size.
+                masks[name]=_mask_proxy(layer,proxy_shape) if name in PARTS else layer
     masks['background']=1-masks['person']
     return masks
+
+
+def _copy_verified_master(source,destination,verification):
+    """Independent file for unchanged comparisons, verified against the decoded master."""
+    with source.open('rb') as src, destination.open('xb') as dst:
+        shutil.copyfileobj(src,dst,length=1024*1024)
+        dst.flush()
+        os.fsync(dst.fileno())
+    if file_hash(destination)!=verification['sha256']:
+        raise RuntimeError('Base comparison copy failed verification')
+    return {**verification,'reopened':False,'verification':'sha256_match_to_reopened_candidate'}
 
 
 def _base(rgb,masks,record,reference_bg,person_target):
@@ -281,7 +246,8 @@ def run_precision_sku(*,dataset_root,sku,output_root,run_name,skin_policy='obser
                     'targets':[str(p) for p in targets],'hashes':hashes})
         atomic_json(staging/'run-identity.json',identity)
         emit('Analyse scene reference')
-        ref=load_high_precision(reference);ref_masks,ref_binding=_perceive(ref.rgb,reference,staging/'masks'/'reference',analysis_edge)
+        ref=load_high_precision(reference)
+        ref_masks,_=_perceive(ref.rgb,reference,staging/'masks'/'reference',analysis_edge,hashes[str(reference)])
         ref_bg=float_region_stats(ref.rgb,ref_masks['background'])
         del ref,ref_masks;gc.collect()
         records=[]
@@ -289,18 +255,18 @@ def run_precision_sku(*,dataset_root,sku,output_root,run_name,skin_policy='obser
             emit(f'Analyse {i+1}/{len(targets)}: {path.name}')
             source=load_high_precision(path)
             maskdir=staging/'masks'/path.stem
-            masks,binding=_perceive(source.rgb,path,maskdir,analysis_edge)
+            masks,binding=_perceive(source.rgb,path,maskdir,analysis_edge,hashes[str(path)])
             bg=float_region_stats(source.rgb,masks['background']);person=float_region_stats(source.rgb,masks['person'])
-            proxy=_proxy(source.rgb,analysis_edge)
-            mp={k:_mask_proxy(m,proxy.shape) for k,m in masks.items() if k in PARTS}
+            proxy_shape=_proxy_shape(source.rgb.shape,analysis_edge)
+            mp={k:_mask_proxy(masks[k],proxy_shape) for k in PREVIEW_PARTS}
             record={'path':str(path),'name':path.name,'stem':path.stem,'metadata':source.metadata,
                     'shape':list(source.rgb.shape[:2]),'background_stats':bg,'person_stats':person,
                     'garment_signature':normalized_garment_signature(person,bg),
                     'face_samples':int(np.count_nonzero(mp['face_skin']>=.99)),
                     'perception':binding['diagnostics'],
-                    'preview_regions':{k:box for k in ('face_skin','neck','hands') if (box:=_bbox(mp[k]))}}
+                    'preview_regions':{k:box for k in PREVIEW_PARTS if (box:=_bbox(mp[k]))}}
             records.append(record)
-            del source,masks,proxy,mp;gc.collect();_verify_inputs(hashes)
+            del source,masks,mp;gc.collect()
         anchor_index,ranking=choose_anchor(records);anchor_record=records[anchor_index]
         ranking=[{k.replace('garment_','person_'):v for k,v in item.items()} for item in ranking]
         person_target=scene_style_target(anchor_record['person_stats'],anchor_record['background_stats'],ref_bg,
@@ -310,12 +276,6 @@ def run_precision_sku(*,dataset_root,sku,output_root,run_name,skin_policy='obser
         skin_index=anchor_index if anchor_index in valid_faces else (max(valid_faces,key=lambda i:records[i]['face_samples']) if valid_faces else anchor_index)
         skin_anchor=records[skin_index]
         emit('Build shared scene/person target and unconfirmed skin candidate')
-        anchor=load_high_precision(skin_anchor['path'])
-        am=_read_masks(staging/'masks'/skin_anchor['stem'],hashes[skin_anchor['path']],skin_anchor['shape'])
-        anchor_base,_=_base(anchor.rgb,am,skin_anchor,ref_bg,person_target)
-        anchor_proxy=_proxy(anchor_base,analysis_edge)
-        anchor_masks={k:_mask_proxy(am[k],anchor_proxy.shape) for k in PARTS}
-        del anchor,am,anchor_base;gc.collect()
         plan={'schema':'echo-sku-precision-v1','skin_policy':skin_policy,
               'reference_role':'scene_background_style_only_not_skin_truth',
               'person_anchor':anchor_record['name'],'skin_anchor':skin_anchor['name'],
@@ -329,20 +289,28 @@ def run_precision_sku(*,dataset_root,sku,output_root,run_name,skin_policy='obser
               'holdout':'16px checkerboard odd tiles; same image, not independent capture',
               'mask_review_status':'unreviewed_candidates','accepted':False}
         atomic_json(staging/'execution-plan.json',plan)
-        items=[];previews=[]
-        for i,record in enumerate(records):
-            path=Path(record['path']);emit(f'Render {i+1}/{len(records)}: {path.name}')
+        # Render the shared anchor once, retaining just its small analysis
+        # arrays. Publish reports and galleries in original filename order.
+        items=[None]*len(records);previews=[None]*len(records)
+        order=[skin_index]+[i for i in range(len(records)) if i!=skin_index]
+        for position,i in enumerate(order,1):
+            record=records[i]
+            path=Path(record['path']);emit(f'Render {position}/{len(records)}: {path.name}')
             source=load_high_precision(path)
-            masks=_read_masks(staging/'masks'/record['stem'],hashes[str(path)],record['shape'])
             original_proxy=_proxy(source.rgb,analysis_edge)
+            masks=_read_masks(staging/'masks'/record['stem'],hashes[str(path)],record['shape'],original_proxy.shape)
             base,base_report=_base(source.rgb,masks,record,ref_bg,person_target)
             bp=_proxy(base,analysis_edge)
-            mp={k:_mask_proxy(m,bp.shape) for k,m in masks.items()}
+            mp={k:masks[k] for k in PARTS}
+            mp.update({k:_mask_proxy(masks[k],bp.shape) for k in ('skin','protected_features')})
+            if i==skin_index:
+                anchor_proxy=bp
+                anchor_masks={k:mp[k] for k in PARTS}
             skin_plan=fit_skin_residual(bp,anchor_proxy,mp['face_skin'],anchor_masks['face_skin'],target_policy=skin_policy)
             trial,trial_report=_skin_trial(bp,anchor_proxy,mp,anchor_masks,skin_plan)
             before_parts=_measure_parts(original_proxy,anchor_proxy,mp,anchor_masks)
             base_parts=_measure_parts(bp,anchor_proxy,mp,anchor_masks)
-            trial_parts=_measure_parts(trial,anchor_proxy,mp,anchor_masks)
+            trial_parts=_measure_parts(trial,anchor_proxy,mp,anchor_masks) if trial_report['applied'] else base_parts
             gate=_residual_gate(base_parts,trial_parts)
             if gate or not trial_report['applied']:
                 corrected=base;skin_report={**trial_report,'applied':False,
@@ -353,8 +321,8 @@ def run_precision_sku(*,dataset_root,sku,output_root,run_name,skin_policy='obser
                 skin_report['strength_selection']=trial_report.get('strength_selection')
                 if not skin_report['applied']:
                     skin_report['withdrawal_reason']=skin_report['reason']
-            cp=_proxy(corrected,analysis_edge)
-            final_parts=_measure_parts(cp,anchor_proxy,mp,anchor_masks)
+            cp=bp if corrected is base else _proxy(corrected,analysis_edge)
+            final_parts=base_parts if cp is bp else _measure_parts(cp,anchor_proxy,mp,anchor_masks)
             final_gate=_residual_gate(base_parts,final_parts) if skin_report['applied'] else None
             if final_gate:
                 corrected=base;cp=bp;final_parts=base_parts
@@ -366,16 +334,20 @@ def run_precision_sku(*,dataset_root,sku,output_root,run_name,skin_policy='obser
             if artifact['skin_residual_step_max_rgb']>.035:flags.append('skin_transition_requires_review')
             if skin_report.get('withdrawal_reason'):flags.append('skin_residual_withdrawn')
             # Hard invariants, independent of the proxy metric.
-            protected=masks['protected_features']>=1;outside=masks['skin']==0
-            changed=np.any(corrected!=base,axis=-1)
-            if np.any(changed&(protected|outside)):raise RuntimeError('Local skin residual changed protected/outside pixels')
+            unchanged=corrected is base or np.array_equal(corrected,base)
+            if not unchanged:
+                changed=np.any(corrected!=base,axis=-1)
+                if np.any(changed&((masks['protected_features']>=1)|(masks['skin']==0))):
+                    raise RuntimeError('Local skin residual changed protected/outside pixels')
+                del changed
             native_protection={'protected_residual_changed_pixels':0,'outside_skin_residual_changed_pixels':0,
                                'comparison':'final_vs_base_at_native_resolution'}
             candidate=staging/'candidates'/(path.stem+'.png')
             verification=save_high_precision(corrected,candidate)
             verification['path']=candidate.relative_to(staging).as_posix()
             base_path=staging/'base_comparison'/(path.stem+'.png')
-            base_verification=save_high_precision(base,base_path)
+            base_verification=(_copy_verified_master(candidate,base_path,verification)
+                               if unchanged else save_high_precision(base,base_path))
             base_verification['path']=base_path.relative_to(staging).as_posix()
             report={'schema':1,'input':str(path),'input_sha256':hashes[str(path)],
                     'output':candidate.relative_to(staging).as_posix(),'status':'candidate','accepted':False,
@@ -389,12 +361,14 @@ def run_precision_sku(*,dataset_root,sku,output_root,run_name,skin_policy='obser
                     'base_is_frozen_a0_output':False,'baseline_reason':'same bounded formula; new stats/masks/float path',
                     'background_style_distance':{'before':region_style_distance(record['background_stats'],ref_bg),
                           'after':region_style_distance(float_region_stats(corrected,masks['background']),ref_bg)}}
-            atomic_json(staging/'reports'/(path.stem+'.json'),report);items.append(report)
-            del source,masks,base,corrected,changed,protected,outside;gc.collect()
+            atomic_json(staging/'reports'/(path.stem+'.json'),report);items[i]=report
+            del source,masks,base,corrected,original_proxy,trial,bp,cp,mp;gc.collect()
             from .precision_preview import create_image_previews
-            previews.append(create_image_previews(path,candidate,reference,staging/'previews',
-                             base=base_path,regions=record['preview_regions'],label=path.stem))
-            _verify_inputs(hashes)
+            # Identical masters share a single preview decode, not an inode.
+            previews[i]=create_image_previews(path,candidate,reference,staging/'previews',
+                             base=candidate if unchanged else base_path,regions=record['preview_regions'],label=path.stem)
+            previews[i]['base']=str(base_path)
+            _verify_inputs({str(p):hashes[str(p)] for p in (path,reference)})
         from .precision_preview import build_gallery
         gallery=build_gallery(previews,staging/'previews',title=f'ECHO · {sku} · 待确认测试')
         summary={'schema':'echo-sku-precision-v1','sku':sku,'run_name':run_name,

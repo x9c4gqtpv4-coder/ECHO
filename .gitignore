@@ -41,6 +41,7 @@ artifacts/
 tools/person_mask/bin/
 tools/face_mask/bin/
 tools/pose_evidence/bin/
+tools/fast_render/bin/
 
 # 本机导出的源码包与纯文本合集，不重复提交生成物。
 deliverables/

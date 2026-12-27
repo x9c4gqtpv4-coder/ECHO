@@ -25,6 +25,8 @@ from batch_color.workflow import (
     ensure_sku_profile,
     load_sku_profile,
     profile_confirmed_garment,
+    seal_sku_output,
+    validate_target_names,
 )
 
 
@@ -582,6 +584,7 @@ def _publish_flat_sku_output(
     replace_output: bool,
 ) -> None:
     """Publish owned artifacts while preserving unrelated legacy directories."""
+    seal_sku_output(staging)
     if final.is_symlink():
         raise ValueError(f"Refusing symlink SKU output: {final}")
     unexpected = sorted(path.name for path in staging.iterdir() if path.name not in _FLAT_OUTPUT_ENTRIES)
@@ -674,6 +677,7 @@ def run_sku_pilot(
     set_color_tolerance: float = 2.0,
 ) -> tuple[Path, dict[str, object]]:
     manifest = scan_sku(dataset_root, sku)
+    validate_target_names(manifest.targets)
     output_base = Path(output_root).resolve()
     source_directory = Path(manifest.directory).resolve()
     if output_base == source_directory or output_base.is_relative_to(source_directory):

@@ -1,75 +1,154 @@
-"""Mac terminal entry; existing CLI commands own colour and file safety."""
+"""Mac terminal. One in-process job per shared reference or SKU."""
 from __future__ import annotations
 
+from dataclasses import dataclass
 from datetime import datetime
-import os
 from pathlib import Path
-import subprocess
-import sys
 import uuid
 
 from . import __version__
+from .batch_paths import IMAGE_SUFFIXES as SUFFIXES, _inputs, _name_key, _no_symlinks, _resolve_input
+from .fast_batch import run_fast_batch
+from .foreground import vision_kernel
 from .masking import find_vision_helper
 
-MODES = ('单张参考追色', '同一参考批量追色', 'SKU 套图：各自指定场景')
-SUFFIXES = {'.jpg', '.jpeg', '.png', '.tif', '.tiff'}
+MODES = ('单张参考追色', '同一参考批量追色', 'SKU 套图', '透明抠图')
+_REASONS = {
+    'suspected_missing_clothing': '衣物可能不完整',
+    'suspected_filled_gap': '内侧空隙可能被填实',
+    'edge_missing_support': '局部轮廓证据不足',
+    'edge_low_contrast': '衣物或发丝接近背景色',
+    'edge_excessive_mixture': '半透明范围异常大，保留基础校色',
+    'edge_direction_conflict': '不同方向识别结果不一致',
+    'interior_gap_uncertain': '衣料之间的空隙仍需确认',
+}
 
 
-def cli_command():
-    return [sys.executable,'--cli'] if getattr(sys,'frozen',False) else [sys.executable,'-u','-m','batch_color']
+def _looks_like_sku(folder):
+    return any(p.suffix.lower() in SUFFIXES and p.stem.startswith(('指定场景', '成品动作'))
+               for p in folder.iterdir())
+
+
+@dataclass
+class Job:
+    sources: list[Path]
+    reference: Path | None
+    output: Path
+    mode: str
+    person: bool
+    masks: dict[Path, Path]
+    notices: tuple[str, ...] = ()
+
+    def run(self):
+        if self.mode in MODES[:2] and not (vision_kernel() or find_vision_helper()):
+            # Keep the existing portable single-image engine on non-Vision hosts.
+            from .cli import main as cli
+            print('未启用 Mac Vision，使用基础参考匹配。')
+            self.output.mkdir(parents=True, exist_ok=False)
+            for path in self.sources:
+                args = ['match', '--input', str(path), '--reference', str(self.reference),
+                        '--output', str(self.output / (path.stem + '.png')),
+                        '--preview', str(self.output / (path.stem + '-comparison.jpg')),
+                        '--mode', 'both' if self.person else 'background']
+                for p, flag in ((path, '--background-mask'), (self.reference, '--reference-mask')):
+                    if p in self.masks:
+                        args.extend([flag, str(self.masks[p])])
+                if cli(args) not in (0, 3):
+                    raise RuntimeError(f'处理失败 {path.name}')
+            return
+        options = {} if self.person else {'person_strength': 0.0}
+        return run_fast_batch(self.sources, self.reference, self.output, shared=self.mode == MODES[2],
+                              cutout=self.mode == MODES[3], background_masks=self.masks, **options)
 
 
 def build_jobs(source, reference, output, *, mode, person=True, source_mask='', reference_mask=''):
-    """Validate the complete job list before any output is created."""
     if mode not in MODES:
         raise ValueError('请选择有效的处理方式')
-    src=Path(source).expanduser().resolve(strict=True)
-    destination=Path(output).expanduser().resolve()
+    src = _resolve_input(source)
+    destination = Path(output).expanduser().absolute()
+    _no_symlinks(destination)
+    destination = destination.resolve()
     if destination.exists():
         raise FileExistsError('结果目录已经存在，请选择新目录')
-    if mode==MODES[2]:
-        if not src.is_dir():raise ValueError('SKU 模式请选择套图目录或包含各套的父目录')
-        folders=[src] if any(src.glob('指定场景.*')) else sorted(
-            p for p in src.iterdir() if p.is_dir() and any(p.glob('指定场景.*')))
-        if not folders:raise ValueError('没有找到包含指定场景的 SKU 文件夹')
-        if not find_vision_helper():
-            raise ValueError('原两区 SKU 流程需要 macOS Vision；请按说明启用 Mac 增强识别')
-        if destination==src or src in destination.parents:
-            raise ValueError('输出位置请选择素材目录之外')
-        from .sku import scan_sku
-        for folder in folders:scan_sku(folder.parent,folder.name)
-        return [cli_command()+['sku-pilot',
-                 '--dataset-root',str(p.parent),'--sku',p.name,
-                 '--output-root',str(destination),'--run-name','desktop',
-                 '--pipeline-mode','person-background','--mask-backend','vision'] for p in folders]
-    ref=Path(reference).expanduser().resolve(strict=True)
-    if not ref.is_file() or ref.suffix.lower() not in SUFFIXES:raise ValueError('请选择有效的参考图片')
-    if mode==MODES[0]:
-        if not src.is_file() or src.suffix.lower() not in SUFFIXES:raise ValueError('请选择原图')
-        sources=[src]
+    if src.is_dir() and src in destination.parents:
+        raise ValueError('输出位置请选择素材目录之外')
+    if mode in MODES[2:] and not (vision_kernel() or find_vision_helper()):
+        raise ValueError('请启用 Mac Vision 识别')
+    if mode == MODES[2]:
+        if source_mask or reference_mask:
+            raise ValueError('SKU 自动识别不接受外部蒙版')
+        if not src.is_dir():
+            raise ValueError('请选择 SKU 目录或包含各套的父目录')
+        folders = [src] if _looks_like_sku(src) else []
+        ignored = []
+        for entry in sorted(src.iterdir()):
+            if entry.name.startswith('.'):
+                continue
+            if entry.is_dir():
+                folder = _resolve_input(entry)
+                if _looks_like_sku(folder):
+                    folders.append(folder)
+                else:
+                    ignored.append(f'跳过目录 {entry.name}，没有指定场景或成品动作命名')
+            elif not folders or not entry.stem.startswith(('指定场景', '成品动作')):
+                ignored.append(f'跳过文件 {entry.name}，不属于 SKU 指定场景或成品动作')
+        if not folders:
+            raise ValueError('没有找到包含指定场景的 SKU 文件夹')
+        if len({_name_key(p.name) for p in folders}) != len(folders):
+            raise ValueError('SKU 目录名冲突，请先区分后再处理')
+        jobs = []
+        for folder in folders:
+            _, ref, targets = _inputs(folder.parent, folder.name)
+            jobs.append(Job(targets, ref, destination / folder.name, mode, person, {}))
+        jobs[0].notices = tuple(ignored)
+        return jobs
+    ref = None if mode == MODES[3] else _resolve_input(reference)
+    if ref is not None and (not ref.is_file() or ref.suffix.lower() not in SUFFIXES):
+        raise ValueError('请选择有效的参考图片')
+    if src.is_dir() and mode != MODES[0]:
+        candidates = sorted(p for p in src.iterdir() if p.is_file() and
+                            p.suffix.lower() in SUFFIXES and (not ref or not p.samefile(ref)))
+        sources = [_resolve_input(p) for p in candidates]
+    elif src.is_file() and mode != MODES[1] and src.suffix.lower() in SUFFIXES:
+        sources = [src]
     else:
-        if not src.is_dir():raise ValueError('批量模式请选择原图文件夹')
-        if destination==src or src in destination.parents:raise ValueError('输出位置请选择素材目录之外')
-        sources=sorted(p for p in src.iterdir() if p.is_file() and p.suffix.lower() in SUFFIXES and p.resolve()!=ref)
-    if not sources:raise ValueError('没有可处理的图片')
-    if len({p.stem.casefold() for p in sources})!=len(sources):raise ValueError('存在同名不同后缀图片，请先区分文件名')
-    if ref==destination or any(p==destination for p in sources):raise ValueError('输出不能覆盖输入')
-    sm=Path(source_mask).expanduser().resolve(strict=True) if source_mask else None
-    rm=Path(reference_mask).expanduser().resolve(strict=True) if reference_mask else None
-    if rm and not rm.is_file():raise ValueError('参考蒙版应为图片文件')
-    jobs=[]
-    for path in sources:
-        mask=(sm/(path.stem+'.png') if sm and sm.is_dir() else sm)
-        if mask and not mask.is_file():raise ValueError(f'缺少原图背景蒙版：{path.stem}.png')
-        if mode==MODES[1] and sm and not sm.is_dir():raise ValueError('批量原图蒙版应为目录，每张对应同名 PNG')
-        command=cli_command()+['match','--input',str(path),
-                 '--reference',str(ref),'--output',str(destination/(path.stem+'.png')),
-                 '--preview',str(destination/(path.stem+'-comparison.jpg')),
-                 '--mode','both' if person else 'background','--mask-backend','auto']
-        if mask:command+=['--background-mask',str(mask)]
-        if rm:command+=['--reference-mask',str(rm)]
-        jobs.append(command)
-    return jobs
+        raise ValueError('请选择原图或素材文件夹')
+    if not sources or len({_name_key(p.stem) for p in sources}) != len(sources):
+        raise ValueError('请检查素材是否为空或有重名文件')
+    masks = {}
+    if reference_mask:
+        if ref is None:
+            raise ValueError('抠图不需要参考蒙版')
+        masks[ref] = _resolve_input(reference_mask)
+    if source_mask:
+        sm = _resolve_input(source_mask)
+        if src.is_dir() and not sm.is_dir():
+            raise ValueError('批量原图蒙版应为目录，每张对应同名 PNG')
+        for p in sources:
+            masks[p] = _resolve_input(sm / (p.stem + '.png')) if sm.is_dir() else sm
+    if any(not p.is_file() for p in masks.values()):
+        raise ValueError('缺少对应的蒙版文件')
+    ignored = tuple(f'跳过 {p.name}，目录不会递归处理或格式不支持'
+                    for p in sorted(src.iterdir())
+                    if not p.name.startswith('.') and p not in candidates and
+                    (not ref or not (p.is_file() and p.samefile(ref)))) if src.is_dir() else ()
+    return [Job(sources, ref, destination, mode, person, masks, ignored)]
+
+
+def print_review(summary, label=''):
+    """Use identical risk messages for the terminal and fast CLI."""
+    for name, reasons in summary.get('edge_review', {}).items():
+        print(f'{name} 需要复核边缘，' + '、'.join(_REASONS.get(k, '轮廓证据不足') for k in reasons))
+    if summary.get('reference_mask', {}).get('review_reasons'):
+        print('请同时检查参考图的人物轮廓。')
+    for name, reasons in summary.get('color_review', {}).items():
+        print(f'{name} 需要复核色彩，' + '、'.join(str(k) for k in reasons))
+    if summary.get('within_person_tolerance') is False:
+        print(f'{label} 人物色彩差异超限，请复核整套对照。')
+    garment = summary.get('garment_calibration')
+    if garment:
+        state = garment.get('status', 'unverified') if isinstance(garment, dict) else str(garment)
+        print(f'服装独立校准状态 {state}，未确认商品实色时仍需复核。')
 
 
 def read_path(prompt,default=''):
@@ -83,27 +162,59 @@ def read_path(prompt,default=''):
     return parts[0]
 
 
+def _default_output_parent(source):
+    if not source.is_relative_to(Path('/Volumes')):
+        return source.parent / 'ECHO输出'
+    home = Path.home()
+    downloads = home / 'Downloads'
+    try:
+        _no_symlinks(downloads)
+        local = downloads.is_dir() and downloads.stat().st_dev == home.stat().st_dev
+    except ValueError:
+        local = False
+    parent = downloads if local else home
+    for index in range(100):
+        name = 'ECHO校色输出' if index == 0 else 'ECHO校色输出_本机' + (f'_{index}' if index > 1 else '')
+        candidate = parent / name
+        try:
+            _no_symlinks(candidate)
+        except ValueError:
+            continue
+        if not candidate.exists() or candidate.is_dir():
+            return candidate
+    raise ValueError('未找到本机常规输出位置，请先整理 ECHO 校色输出目录')
+
+
 def main():
-    print(f'\nECHO · 回响 {__version__}\n本地校色，结果另存，不覆盖原图。\n')
-    print('1 同一参考追色（单张或图片文件夹）\n2 SKU 套图（每套自己的指定场景）')
-    choice=input('输入 1 或 2，回车默认 1：').strip() or '1'
-    if choice not in {'1','2'}:raise ValueError('请输入 1 或 2')
-    source=read_path('拖入原图 / 素材文件夹，然后回车：')
-    if not source:raise ValueError('未选择素材')
-    src=Path(source).expanduser().resolve(strict=True)
-    reference='' if choice=='2' else read_path('拖入参考图片，然后回车：')
-    parent=read_path('拖入输出父目录（直接回车存到素材旁的 ECHO输出）：',str(src.parent/'ECHO输出'))
-    mode=MODES[2] if choice=='2' else (MODES[1] if src.is_dir() else MODES[0])
-    person=True if choice=='2' else input('人物和服装也随场景调整？[Y/n]：').strip().lower()!='n'
-    if not find_vision_helper():print('提示：当前没有 Mac Vision，单张/同参考批量将使用基础背景估计。')
-    output=Path(parent).expanduser().resolve()/('ECHO-'+datetime.now().strftime('%Y%m%d-%H%M%S')+'-'+uuid.uuid4().hex[:6])
-    jobs=build_jobs(source,reference,output,mode=mode,person=person)
-    output.mkdir(parents=True,exist_ok=False)
-    for index,command in enumerate(jobs,1):
-        print(f'\n正在处理 {index}/{len(jobs)} …',flush=True)
-        code=subprocess.run(command).returncode
-        if code not in (0,3):raise RuntimeError(f'处理未完成，已停止后续任务。已完成结果保存在：{output}')
-    print(f'\n完成 {len(jobs)} 项。结果：{output}\n请查看对比图，复核颜色、服装和边缘后再交付。')
+    print(f'\nECHO · 回响 {__version__}\n本地处理，原图不覆盖。\n')
+    print('1 参考追色（单张或文件夹）\n2 SKU 套图（各自指定场景）\n3 人像抠图（透明 PNG 和蒙版）')
+    choice = input('回车默认 1，或输入 2、3 选择其他方式 ').strip() or '1'
+    if choice not in {'1', '2', '3'}:
+        raise ValueError('请输入 1、2 或 3')
+    source = read_path('拖入原图或素材文件夹，按回车 ')
+    if not source:
+        raise ValueError('未选择素材')
+    src = _resolve_input(source)
+    reference = read_path('拖入参考图片，按回车 ') if choice == '1' else ''
+    default_output = _default_output_parent(src)
+    if src.is_relative_to(Path('/Volumes')):
+        print(f'外置盘素材默认另存本机 {default_output}，也可拖入其他输出位置。')
+    parent = read_path(f'拖入输出父目录，回车默认 {default_output} ', str(default_output))
+    mode = MODES[int(choice)] if choice != '1' else MODES[int(src.is_dir())]
+    person = choice != '1' or input('人物和服装也随场景调整？[Y/n] ').strip().lower() != 'n'
+    output = Path(parent).expanduser().absolute() / ('ECHO-' + datetime.now().strftime('%Y%m%d-%H%M%S') + '-' + uuid.uuid4().hex[:6])
+    jobs = build_jobs(source, reference, output, mode=mode, person=person)
+    for job in jobs:
+        for notice in job.notices:
+            print(notice)
+    print(f'已确认 {len(jobs)} 组，共 {sum(len(job.sources) for job in jobs)} 张，原图保持不变。')
+    for index, job in enumerate(jobs, 1):
+        print(f'\n正在处理第 {index}/{len(jobs)} 组，共 {len(job.sources)} 张 …', flush=True)
+        result = job.run()
+        if result:
+            print_review(result[1], job.output.name)
+    print(f'\n已另存 {sum(len(job.sources) for job in jobs)} 张\n{output}\n请复核发丝和服装边缘后再交付。')
 
 
-if __name__=='__main__':main()
+if __name__ == '__main__':
+    main()

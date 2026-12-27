@@ -64,6 +64,30 @@ class PerceptionV2Tests(unittest.TestCase):
             self.assertFalse(np.any(result.masks[name]))
         self.assertEqual(result.diagnostics["parts"]["forehead"]["status"], "unmeasurable")
 
+    def test_outline_growth_requires_a_nearby_seed_and_no_competing_label(self):
+        from batch_color.perception_v2 import _outline_support
+        support = np.zeros((12,12),np.float32)
+        support[4:9,4:8] = 1
+        person = np.full_like(support,.4)
+        probability = np.full_like(person,.6)
+        competing = np.zeros_like(support)
+        competing[3,5] = .61
+        protected = np.zeros_like(person,bool)
+        protected[3,6] = True
+        expanded = _outline_support(support,probability,competing,person,protected)
+        self.assertEqual(expanded[3,4],1)
+        self.assertEqual(expanded[3,5],0)
+        self.assertEqual(expanded[3,6],0)
+        self.assertEqual(expanded[0,0],0)
+
+    def test_evidence_is_not_reinterpreted_as_a_fresh_automatic_mask(self):
+        image, evidence = self.scene()
+        evidence["person"][:,20] = .45
+        with patch("batch_color.perception_v2.refine_person_alpha", side_effect=AssertionError):
+            result = analyze_regions(image,evidence=evidence,pose=face_pose(),refine_edges=True)
+        np.testing.assert_array_equal(result.masks["person"], evidence["person"])
+        self.assertTrue(np.all(result.masks["garment"] <= evidence["person"]))
+
     def test_competing_clothes_evidence_cannot_be_skin(self):
         image, evidence = self.scene()
         evidence["garment"][10:65, 25:75] = .94
@@ -143,7 +167,7 @@ class PerceptionV2Tests(unittest.TestCase):
 
     def test_dependency_failure_does_not_invent_semantics(self):
         image, _ = self.scene()
-        with patch("batch_color.perception_v2.vision_person_mask", side_effect=FileNotFoundError("missing")), \
+        with patch("batch_color.perception_v2.person_proposal", side_effect=FileNotFoundError("missing")), \
              patch("batch_color.perception_v2.mediapipe_multiclass", side_effect=FileNotFoundError("missing")), \
              patch("batch_color.perception_v2.vision_pose_evidence", side_effect=FileNotFoundError("missing")):
             result = analyze_regions(image)

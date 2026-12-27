@@ -62,7 +62,7 @@ def _doctor() -> int:
     print("Fine ATR18 adapter: available; local audited safetensors model required")
     print(f"Fine parser dependencies installed: {'yes' if fine_dependencies else 'no (optional)'}")
     print(f"CPU edge matting installed: {'yes' if importlib.util.find_spec('pymatting') else 'no (optional matting extra)'}")
-    print("Automatic quality approval: unavailable; use sku-review for explicit human approval")
+    print("Automatic quality approval: unavailable; sku-review requires the full (non-fast) SKU package")
     return 0 if supported_python else 1
 
 
@@ -272,6 +272,40 @@ def _batch(args: argparse.Namespace) -> int:
 
 def _sku_pilot(args: argparse.Namespace) -> int:
     output_root = args.output_root or str(Path(args.dataset_root) / "校色输出")
+    if (args.garment_check is not None or args.garment_match is not None) and not args.fast:
+        raise ValueError('服装核验和独立校准仅用于 --fast')
+    if args.fast:
+        from .fast_batch import run_fast_batch
+        from .batch_paths import _inputs
+        if (args.pipeline_mode != 'person-background' or args.mask_backend != 'vision'
+                or args.mask_quality != 'accurate' or args.replace_output or args.garment_anchor
+                or args.garment_kind != 'set' or args.garment_hint != 'any'
+                or args.garment_strength != .58 or args.skin_strength != .22 or args.hair_strength != .12
+                or args.parser_backend != 'mediapipe' or args.pose_backend != 'vision'):
+            raise ValueError('Fast SKU requires automatic two-region Vision and a new output directory')
+        folder, reference, sources = _inputs(args.dataset_root, args.sku)
+        if not args.output_root and folder.is_relative_to(Path('/Volumes')):
+            from .console import _default_output_parent
+            output_root = _default_output_parent(folder)
+        final, summary = run_fast_batch(
+            sources, reference, Path(output_root) / args.sku, shared=True, run_name=args.run_name,
+            background_strength=A0_BASELINE.background_strength if args.background_strength is None else args.background_strength,
+            person_strength=A0_BASELINE.person_strength if args.person_strength is None else args.person_strength,
+            tolerance=args.set_color_tolerance, garment_check=args.garment_check,
+            garment_match=args.garment_match)
+        print(f"快速套图已生成 {summary['count']} 张，待复核 {final}")
+        from .console import print_review
+        print_review(summary, args.sku)
+        return 3 if args.strict_quality_exit else 0
+    # Reuse the frozen scanner's selection without hashing the entire SKU twice.
+    from .batch_paths import _component
+    from .sku import _role_files
+    from .workflow import validate_target_names
+    root = Path(args.dataset_root).resolve()
+    folder = (root / _component(args.sku, 'SKU')).resolve()
+    if folder.parent != root or not folder.is_dir():
+        raise ValueError("请指定数据根目录下的 SKU 文件夹")
+    validate_target_names(_role_files(folder, '成品动作'))
     if args.pipeline_mode == "person-background":
         final, summary = run_sku_simple_pilot(
             dataset_root=args.dataset_root,
@@ -320,6 +354,8 @@ def _sku_pilot(args: argparse.Namespace) -> int:
         f"{summary.get('baseline_diagnostics_passed', summary['automatic_checks_passed'])}"
     )
     print("Quality approval: pending human review")
+    if summary.get("baseline", {}).get("runtime_compatibility", {}).get("compatible") is False:
+        print("运行环境与 A0 基准标识不一致，请核对原生组件与依赖。")
     print(f"Contact sheet: {final / '整套对照.jpg'}")
     return 3 if args.strict_quality_exit else 0
 
@@ -903,6 +939,10 @@ def build_parser() -> argparse.ArgumentParser:
     _transfer_options(batch)
 
     sku_pilot = commands.add_parser("sku-pilot", help="按 SKU 双锚点生成整套待复核候选")
+    sku_pilot.add_argument("--fast", action="store_true", help="快速生成两区候选及人像蒙版，仅限新目录")
+    cloth = sku_pilot.add_mutually_exclusive_group()
+    cloth.add_argument("--garment-check", type=Path, help="同款服装核验目录，含标准.png 和蒙版子目录，仅测量")
+    cloth.add_argument("--garment-match", type=Path, help="仅用于已人工确认的同款标准和逐图服装蒙版，允许小幅服装校准")
     sku_pilot.add_argument("--dataset-root", required=True)
     sku_pilot.add_argument("--sku", required=True)
     sku_pilot.add_argument("--output-root", help="默认 <dataset-root>/校色输出")

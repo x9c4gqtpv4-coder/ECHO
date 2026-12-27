@@ -22,9 +22,9 @@
 
 ## 下载使用
 
-到 [GitHub Releases](https://github.com/x9c4gqtpv4-coder/ECHO/releases) 下载 **ECHO-0.8.1-Mac-arm64.zip**，完整解压后双击 `Start-ECHO.command`，在终端里按提示拖入原图、参考和输出目录，即可处理。支持单张、同参考批量，以及每套 SKU 对应自己的指定场景。
+**[下载 ECHO 0.12.0 · Mac 离线包](https://github.com/x9c4gqtpv4-coder/ECHO/releases/download/v0.12.0/ECHO-0.12.0-Mac-arm64.zip)**　·　[版本说明与校验值](https://github.com/x9c4gqtpv4-coder/ECHO/releases/tag/v0.12.0)　·　[历史版本](https://github.com/x9c4gqtpv4-coder/ECHO/releases)
 
-Mac 终端包内置 Python、依赖和 Vision 人物识别，接收方无需安装 Python 或 Xcode，不上传图片。当前构建用于 Apple 芯片 Mac；Intel Mac 可使用源码启动方式。详见 [三步使用说明](START_HERE.md)。
+适用于 Apple 芯片 Mac 和 macOS 14 及以上版本。完整解压后双击 `Start-ECHO.command`，选择参考追色、SKU 套图或透明抠图。无需安装 Python 或 Xcode，照片在本机处理。此包未经 Apple 公证，打开前请核对来源和校验值。[三步使用说明](START_HERE.md)
 
 ### 核心功能：精准参考追色
 
@@ -164,9 +164,9 @@ CLI 和 `ECHO Refine Mask` 节点接口已实现。详见 [使用方法](docs/MA
 
 ## 当前状态
 
-- 当前源码版本：`0.8.1`，新增 Mac 终端启动和分发包；肤色与空间光色通路均为可选测试能力。GitHub 源码更新不等于 Comfy Registry / RunningHub 已同步发布。
-- 本地公开功能范围复测：**313 项通过，0 失败，0 跳过**（macOS ARM64 / Python 3.12.14；原 258 项加户外 55 项）。不含未发布的 PS 实验测试。
-- 验证范围：原有追色与 A0 基线、蒙版约束、稀疏求解、户外受控反例、命令行和节点入口；没有用未提供的户外失败样片宣称真实画质验收。
+- 当前源码为 `0.12.0`。Mac 终端复用参考图，校色与抠图共用原尺寸轮廓。疑似被衣料堵住的细缝会局部复查。快速套图在色差可能增大时会减小调整幅度。原版 A0 入口保留。[新版功能和验收边界](docs/FAST_0.12.0.md)
+- 公开源码在 macOS ARM64、Python 3.12.16 上复测，**591 项通过，0 失败，0 跳过**。覆盖原版 A0 回归、边缘处理、服装色差核验、命令行和节点入口。
+- 自动测试无法确认商品实色。交付前请检查细发、透纱、近色背景和衣袖内侧等容易误判的区域。
 - 开源许可：[MIT License](LICENSE)
 
 更详细的技术内容：

@@ -10,6 +10,7 @@ from dataclasses import dataclass
 import numpy as np
 
 from .color import srgb_to_oklab, oklab_to_srgb
+from .fast_render import try_render_float
 from .sku_pipeline import RegionStats
 from .transfer import _bounded_luminance_curve
 
@@ -88,12 +89,14 @@ def _validate_stats(s,*,target=False):
 def render_base(source,plans,*,protected_mask=None,tile_rows=128):
     rgb=checked_rgb(source)
     if type(tile_rows)is not int or not 1<=tile_rows<=1024:raise ValueError('Invalid tile_rows')
-    protection=np.zeros(rgb.shape[:2],np.float32) if protected_mask is None else checked_mask(protected_mask,rgb.shape[:2])
+    protection=None if protected_mask is None else checked_mask(protected_mask,rgb.shape[:2])
     if len(plans)>2:raise ValueError('Base rendering supports at most two complementary regions')
-    total=np.zeros(rgb.shape[:2],np.float32);curves=[];names=set()
+    curves=[];names=set()
     for p in plans:
         if not isinstance(p,FloatRegionPlan) or not p.name or p.name in names:raise ValueError('Unique named region plans required')
-        names.add(p.name);m=checked_mask(p.mask,rgb.shape[:2]);total+=m
+        names.add(p.name);m=checked_mask(p.mask,rgb.shape[:2])
+        if curves and np.max(curves[0][1]+m)>1.00001:
+            raise ValueError('Base region masks overlap beyond unity')
         for value,cap in ((p.strength,1),(p.luminance_cap,.12),(p.chroma_cap,.08)):
             if not np.isscalar(value) or not np.isfinite(value) or not 0<=value<=cap:raise ValueError('Invalid bounded region parameter')
         _validate_stats(p.source);_validate_stats(p.target,target=True)
@@ -102,25 +105,29 @@ def render_base(source,plans,*,protected_mask=None,tile_rows=128):
         db=float(np.clip(p.target.b_median-p.source.b_median,-p.chroma_cap,p.chroma_cap))
         identity=p.source.l_quantiles==p.target.l_quantiles and p.source.a_median==p.target.a_median and p.source.b_median==p.target.b_median
         curves.append((p,m,x,y,da,db,identity))
-    if np.max(total)>1.00001:raise ValueError('Base region masks overlap beyond unity')
     def report(output,clipped=0,editable_count=0):
         return {'schema':'echo-floating-two-region-v1','accepted':False,
             'no_op':bool(np.array_equal(rgb,output)),'intermediate_quantization':False,
             'color_formula':'legacy_bounded_oklab_two_region','frozen_a0_modified':False,
             'editable_pixels':editable_count,'gamut_clipped_pixels':clipped,
             'gamut_clipped_fraction':clipped/max(editable_count,1),
-            'protected_changed_pixels':int(np.count_nonzero(np.any(output[protection==1]!=rgb[protection==1],axis=-1))),
+            'protected_changed_pixels':0 if protection is None else int(np.count_nonzero(np.any(output[protection==1]!=rgb[protection==1],axis=-1))),
             'plans':[{'name':p.name,'strength':p.strength,'luminance_cap':p.luminance_cap,'chroma_cap':p.chroma_cap} for p in plans]}
     if not any(not identity and p.strength>0 for p,m,x,y,da,db,identity in curves):
         output=rgb.copy()
         return output,report(output)
+    native=try_render_float(rgb,curves,protection,tile_rows)
+    if native is not None:
+        output,clipped,editable_count=native
+        return output,report(output,clipped,editable_count)
     output=rgb.copy();clipped=0;editable_count=0
     for start in range(0,rgb.shape[0],tile_rows):
         end=min(start+tile_rows,rgb.shape[0]);tile=rgb[start:end]
         lab=srgb_to_oklab(tile);delta=np.zeros_like(lab);weight=np.zeros(tile.shape[:2],np.float32)
         for p,m,x,y,da,db,identity in curves:
             if identity or p.strength==0:continue
-            w=m[start:end]*p.strength*(1-protection[start:end])
+            w=m[start:end]*p.strength
+            if protection is not None:w*=1-protection[start:end]
             delta[...,0]+=w*np.clip(np.interp(lab[...,0],x,y)-lab[...,0],-p.luminance_cap,p.luminance_cap)
             delta[...,1]+=w*da;delta[...,2]+=w*db;weight+=w
         if not np.any(weight):continue

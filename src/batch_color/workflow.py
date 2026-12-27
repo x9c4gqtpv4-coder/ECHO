@@ -4,10 +4,13 @@ from __future__ import annotations
 import json
 import os
 import shutil
+import unicodedata
 import uuid
 from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
+
+from PIL import Image
 
 from batch_color.baseline import A0_BASELINE
 from batch_color.planning import validate_shadow_plan
@@ -264,14 +267,109 @@ def _verified_candidates(root: Path, summary: dict[str, object]) -> dict[str, st
         if not isinstance(item, dict):
             raise ValueError("Invalid SKU summary item")
         relative = Path(str(item.get("output", "")))
-        path = (root / relative).resolve()
-        if not path.is_relative_to(root.resolve()) or not path.is_file():
-            raise ValueError(f"Candidate is missing or outside the SKU output: {relative}")
+        path = _owned_file(root, relative, CANDIDATE_DIRECTORY)
+        if relative.as_posix() in records:
+            raise ValueError("Duplicate candidate record")
         digest = file_hash(path)
         if digest != item.get("output_sha256"):
             raise RuntimeError(f"Candidate hash mismatch: {relative}")
         records[relative.as_posix()] = digest
+    if set(_owned_files(root, CANDIDATE_DIRECTORY)) != set(records):
+        raise RuntimeError("Candidate directory does not match its exact output manifest")
     return records
+
+
+def validate_target_names(targets) -> None:
+    """Reject output and matte collisions before any image processing."""
+    stems = [unicodedata.normalize("NFC", Path(name).stem).casefold() for name in targets]
+    if len(set(stems)) != len(stems):
+        raise ValueError("Target stems collide after output and mask normalization")
+
+
+def _owned_file(root: Path, relative: Path, directory: str) -> Path:
+    if relative.is_absolute() or not relative.parts or relative.parts[0] != directory or any(
+        part in {"..", "."} for part in relative.parts
+    ) or len(relative.parts) < 2:
+        raise ValueError(f"Artifact is outside its owned directory: {relative}")
+    path = root
+    for part in relative.parts:
+        path /= part
+        if path.is_symlink():
+            raise ValueError(f"Refusing linked review artifact: {relative}")
+    if not path.is_file() or not path.resolve().is_relative_to(root.resolve()):
+        raise ValueError(f"Review artifact is missing or not a regular file: {relative}")
+    return path
+
+
+def _owned_files(root: Path, directory: str) -> dict[str, str]:
+    folder = root / directory
+    if folder.is_symlink() or not folder.is_dir():
+        raise ValueError(f"Review artifact directory is missing or linked: {directory}")
+    records = {}
+    for path in sorted(folder.rglob("*")):
+        if path.is_symlink():
+            raise ValueError(f"Refusing linked review artifact: {path.relative_to(root)}")
+        if path.is_dir():
+            continue
+        relative = path.relative_to(root)
+        _owned_file(root, relative, directory)
+        records[relative.as_posix()] = file_hash(path)
+    return records
+
+
+def _read_review_images(root: Path, records: dict[str, str], *, masks: bool) -> None:
+    for relative, expected in records.items():
+        path = _owned_file(root, Path(relative), "蒙版" if masks else CANDIDATE_DIRECTORY)
+        try:
+            with Image.open(path) as image:
+                if min(image.size) < 1 or image.width * image.height > 32_000_000:
+                    raise ValueError("Review image dimensions are out of bounds")
+                if masks and image.mode != "L":
+                    raise ValueError("Review masks must be grayscale images")
+                image.load()
+        except (OSError, SyntaxError) as error:
+            raise ValueError(f"Undecodable review image: {relative}") from error
+        if file_hash(path) != expected:
+            raise RuntimeError(f"Review image changed during validation: {relative}")
+
+
+def seal_sku_output(root: str | Path) -> dict[str, object]:
+    """Bind publication-time masks to candidates, never infer historic evidence at review."""
+    root = Path(root)
+    summary_path = root / "summary.json"
+    summary = json.loads(summary_path.read_text(encoding="utf-8"))
+    if "artifact_seal" in summary:
+        raise ValueError("Candidate evidence is already sealed; regenerate instead of rebinding")
+    manifest = json.loads((root / "input-manifest.json").read_text(encoding="utf-8"))
+    validate_target_names(manifest["targets"])
+    items = summary.get("items", [])
+    sources = [item.get("input") for item in items if isinstance(item, dict)]
+    if len(sources) != len(set(sources)) or set(sources) != set(manifest["targets"]):
+        raise ValueError("Candidate sources must match the complete target manifest")
+    candidates = _verified_candidates(root, summary)
+    masks = _owned_files(root, "蒙版")
+    if not masks:
+        raise ValueError("Cannot seal candidate generation without mask evidence")
+    _read_review_images(root, candidates, masks=False)
+    _read_review_images(root, masks, masks=True)
+    seal = {"schema_version": 1, "candidates": candidates, "masks": masks}
+    seal["fingerprint"] = payload_hash(seal)
+    summary["artifact_seal"] = seal
+    atomic_json(summary_path, summary)
+    return summary
+
+
+def _verified_artifact_seal(root: Path, summary: dict[str, object], candidates, masks) -> None:
+    seal = summary.get("artifact_seal")
+    if not isinstance(seal, dict) or seal.get("schema_version") != 1:
+        raise ValueError("Historic candidate lacks a generation-time mask seal; regenerate for approval")
+    fields = {key: value for key, value in seal.items() if key != "fingerprint"}
+    if payload_hash(fields) != seal.get("fingerprint"):
+        raise RuntimeError("Artifact seal fingerprint mismatch")
+    if seal.get("candidates") != candidates or seal.get("masks") != masks:
+        raise RuntimeError("Candidate or mask changed since generation-time artifact seal")
+    _read_review_images(root, candidates, masks=False)
+    _read_review_images(root, masks, masks=True)
 
 
 @contextmanager
@@ -306,13 +404,21 @@ def _copied_candidate_hashes(
         parts = Path(relative).parts
         if not parts or parts[0] != CANDIDATE_DIRECTORY:
             raise ValueError(f"Candidate output is outside the owned candidate directory: {relative}")
-        copied = copied_root.joinpath(*parts[1:]).resolve()
-        if not copied.is_relative_to(copied_root.resolve()) or not copied.is_file():
+        copied = copied_root.joinpath(*parts[1:])
+        if copied.is_symlink() or not copied.resolve().is_relative_to(copied_root.resolve()) or not copied.is_file():
             raise RuntimeError(f"Approved staging copy is incomplete: {relative}")
         actual = file_hash(copied)
         if actual != expected:
             raise RuntimeError(f"Candidate changed while it was copied for approval: {relative}")
         result[relative] = actual
+    actual_paths = set()
+    for path in copied_root.rglob("*"):
+        if path.is_symlink():
+            raise ValueError("Refusing linked approved staging artifact")
+        if not path.is_dir():
+            actual_paths.add((Path(CANDIDATE_DIRECTORY) / path.relative_to(copied_root)).as_posix())
+    if actual_paths != set(candidates):
+        raise RuntimeError("Approved copy has an unrecorded or missing file")
     return result
 
 
@@ -359,6 +465,11 @@ def _review_sku_output_locked(
         for path in (summary_path, manifest_path, profile_path, identity_path, plan_path)
     ):
         raise FileNotFoundError("Incomplete SKU candidate package")
+    for path in (summary_path, manifest_path, profile_path, identity_path, plan_path,
+                 root / REVIEWS_DIRECTORY, root / APPROVED_DIRECTORY,
+                 root / REJECTED_DIRECTORY, root / "review-status.json"):
+        if path.is_symlink():
+            raise ValueError(f"Refusing linked SKU review path: {path.name}")
     manifest_payload = json.loads(manifest_path.read_text(encoding="utf-8"))
     try:
         manifest = SKUInput(
@@ -378,13 +489,17 @@ def _review_sku_output_locked(
         raise ValueError("Summary SKU does not match the input manifest")
     if summary.get("status") not in {"candidate", "review"} or summary.get("accepted") is not False:
         raise ValueError("Only an unapproved candidate package can be reviewed")
+    sources = []
     for item in summary.get("items", []):
         if not isinstance(item, dict):
             raise ValueError("Invalid SKU summary item")
         source = str(item.get("input", ""))
+        sources.append(source)
         expected = manifest.input_hashes.get(source)
         if expected is None or item.get("input_sha256") != expected:
             raise RuntimeError("Candidate source evidence does not match the input manifest")
+    if decision == "approve" and (len(set(sources)) != len(sources) or set(sources) != set(manifest.targets)):
+        raise ValueError("Approval requires one candidate for every input target")
     identity = json.loads(identity_path.read_text(encoding="utf-8"))
     identity_sha256 = identity.get("identity_sha256") if isinstance(identity, dict) else None
     if not isinstance(identity_sha256, str):
@@ -403,11 +518,9 @@ def _review_sku_output_locked(
     if summary.get("execution_plan_fingerprint") != plan.get("plan_sha256"):
         raise RuntimeError("Summary execution plan fingerprint mismatch")
     candidates = _verified_candidates(root, summary)
-    mask_hashes = {
-        path.relative_to(root).as_posix(): file_hash(path)
-        for path in sorted((root / "蒙版").rglob("*"))
-        if path.is_file()
-    }
+    mask_hashes = _owned_files(root, "蒙版")
+    if decision == "approve":
+        _verified_artifact_seal(root, summary, candidates, mask_hashes)
     evidence_hashes = {
         "input_manifest_sha256": file_hash(manifest_path),
         "summary_sha256": file_hash(summary_path),
@@ -444,13 +557,19 @@ def _review_sku_output_locked(
     try:
         decision_staged = transaction / "decision"
         if decision == "approve":
-            source = root / CANDIDATE_DIRECTORY
             destination = root / APPROVED_DIRECTORY
             if destination.exists() and not replace_approved:
                 raise FileExistsError(
                     f"Approved output exists; use --replace-approved: {destination}"
                 )
-            shutil.copytree(source, decision_staged)
+            if destination.is_symlink():
+                raise ValueError("Refusing linked approved output")
+            decision_staged.mkdir()
+            for relative in candidates:
+                original = _owned_file(root, Path(relative), CANDIDATE_DIRECTORY)
+                copied = decision_staged.joinpath(*Path(relative).parts[1:])
+                copied.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(original, copied)
             record["approved_outputs"] = _copied_candidate_hashes(
                 decision_staged, candidates
             )
@@ -476,11 +595,7 @@ def _review_sku_output_locked(
         }
         if current_evidence != evidence_hashes:
             raise RuntimeError("SKU review evidence changed during approval")
-        current_masks = {
-            path.relative_to(root).as_posix(): file_hash(path)
-            for path in sorted((root / "蒙版").rglob("*"))
-            if path.is_file()
-        }
+        current_masks = _owned_files(root, "蒙版")
         if current_masks != mask_hashes:
             raise RuntimeError("SKU mask evidence changed during approval")
         if _verified_candidates(root, summary) != candidates:

@@ -2,6 +2,7 @@ import hashlib
 from pathlib import Path
 import tempfile
 import unittest
+from unittest.mock import patch
 
 import numpy as np
 from PIL import Image
@@ -46,6 +47,28 @@ class PrecisionPreviewTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             create_image_previews(self.source, self.output, self.reference, self.dest)
         self.assertFalse(self.dest.exists())
+
+    def test_distinct_inputs_decoded_once_with_multiple_crops_and_aliases(self):
+        pixels=np.zeros((160,120,3),np.uint8)
+        pixels[:80,:,0]=240
+        pixels[80:,:,2]=240
+        Image.fromarray(pixels).save(self.source)
+        boxes={'top':(.1,.1,.8,.3),'bottom':(.1,.6,.8,.3)}
+        with patch('batch_color.precision_preview.Image.open',wraps=Image.open) as opened:
+            record=create_image_previews(self.source,self.output,self.reference,self.dest,
+                                         base=self.output,regions=boxes)
+        self.assertCountEqual([call.args[0] for call in opened.call_args_list],
+                              [path.resolve() for path in (self.source,self.output,self.reference)])
+        for detail,channel in zip(record['details'],(0,2)):
+            with Image.open(detail['path']) as crop:
+                self.assertGreater(crop.getpixel((230,340))[channel],220)
+                self.assertLess(crop.getpixel((230,340))[2-channel],20)
+
+    def test_exif_oriented_panels_match_canonical_dimensions(self):
+        exif=Image.Exif(); exif[274]=6
+        Image.new('RGB',(160,120),(80,90,100)).save(self.source,exif=exif)
+        record=create_image_previews(self.source,self.output,self.reference,self.dest)
+        self.assertEqual(record['original_size'],[120,160])
 
     def test_mask_crop_requires_correct_size_and_nonempty_evidence(self):
         mask = self.root / 'mask.png'

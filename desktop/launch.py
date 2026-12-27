@@ -25,9 +25,14 @@ def main():
     if args.mac_vision:
         if sys.platform!='darwin':raise RuntimeError('Mac Vision requires macOS.')
         subprocess.run(['/bin/zsh',str(root/'scripts/build_person_mask.sh')],check=True)
+        subprocess.run(['/bin/zsh',str(root/'scripts/build_fast.sh')],check=True)
     helper=root/'tools/person_mask/bin/batch-color-person-mask'
     child_env=os.environ.copy()
     if helper.is_file():child_env['BATCH_COLOR_PERSON_MASK_BIN']=str(helper)
+    for component in ('render','vision'):
+        library=root/'tools/fast_render/bin'/f'libecho_{component}.dylib'
+        if library.is_file():
+            child_env.setdefault(f'ECHO_{component.upper()}_LIBRARY',str(library))
     subprocess.run([str(python),'-m','batch_color','doctor'],check=True,env=child_env)
     if not args.install_only:
         subprocess.run([str(python),str(root/'desktop/mac_console.py')],check=True,env=child_env)

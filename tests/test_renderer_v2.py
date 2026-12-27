@@ -76,6 +76,25 @@ class RendererV2Tests(unittest.TestCase):
         np.testing.assert_array_equal(result[fixed], self.rgb[fixed])
         self.assertTrue(np.any(result[~fixed]!=self.rgb[~fixed]))
 
+    def test_validated_dispatch_preserves_protection_and_report_on_both_paths(self):
+        s = self.stats
+        target = RegionStats(s.pixels,s.l_quantiles,s.a_median+.01,s.b_median,0)
+        region = FloatRegionPlan('a',self.mask,s,target,.5,.06,.02)
+        protected = np.zeros_like(self.mask)
+        protected[:10] = 1
+        with patch('batch_color.renderer_v2.try_render_float',return_value=None) as native:
+            with self.assertRaises(ValueError):
+                render_base(self.rgb,[region,FloatRegionPlan('b',self.mask,s,target,.5,.06,.02)])
+            native.assert_not_called()
+            expected,details = render_base(self.rgb,[region],protected_mask=protected)
+            self.assertIs(native.call_args.args[2],protected)
+            native.return_value = (expected, details['gamut_clipped_pixels'], details['editable_pixels'])
+            with patch('batch_color.renderer_v2.srgb_to_oklab', side_effect=AssertionError('double render')):
+                result,report = render_base(self.rgb,[region],protected_mask=protected)
+            self.assertEqual(report,details)
+            self.assertEqual(report['protected_changed_pixels'],0)
+            np.testing.assert_array_equal(result[:10],self.rgb[:10])
+
     def test_invalid_input_is_rejected_even_for_noop(self):
         for source in (np.full_like(self.rgb,np.nan),self.rgb*2,self.rgb.astype(np.uint8)):
             with self.assertRaises(ValueError):render_base(source,[])

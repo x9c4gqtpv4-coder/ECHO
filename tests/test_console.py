@@ -5,8 +5,7 @@ from unittest.mock import patch
 
 from PIL import Image
 
-from batch_color.console import MODES,build_jobs,cli_command,read_path
-from batch_color.cli import main
+from batch_color.console import MODES,build_jobs,read_path
 
 
 class ConsoleTests(unittest.TestCase):
@@ -21,8 +20,10 @@ class ConsoleTests(unittest.TestCase):
         original=self.photo.read_bytes()
         jobs=build_jobs(self.photo,self.reference,self.output,mode=MODES[0],person=False)
         self.assertFalse(self.output.exists())
-        with patch('batch_color.masking.find_vision_helper',return_value=None):
-            self.assertEqual(main(jobs[0][4:]),0)
+        with patch('batch_color.console.vision_kernel',return_value=None), \
+                patch('batch_color.console.find_vision_helper', return_value=None), \
+                patch('batch_color.masking.find_vision_helper',return_value=None):
+            jobs[0].run()
         self.assertEqual(self.photo.read_bytes(),original)
         self.assertTrue((self.output/'image.png').is_file())
         self.assertTrue((self.output/'image-comparison.jpg').is_file())
@@ -33,7 +34,7 @@ class ConsoleTests(unittest.TestCase):
             build_jobs(self.src,self.reference,self.output,mode=MODES[1],source_mask=str(masks))
         Image.new('L',(64,80),255).save(masks/'image.png')
         jobs=build_jobs(self.src,self.reference,self.output,mode=MODES[1],source_mask=str(masks))
-        self.assertIn('--background-mask',jobs[0]);self.assertEqual(len(jobs),1)
+        self.assertEqual(jobs[0].masks, {self.photo: masks/'image.png'});self.assertEqual(len(jobs),1)
         Image.new('RGB',(64,80)).save(self.src/'image.jpg')
         with self.assertRaises(ValueError):build_jobs(self.src,self.reference,self.output,mode=MODES[1])
 
@@ -42,25 +43,61 @@ class ConsoleTests(unittest.TestCase):
         self.output.mkdir()
         with self.assertRaises(FileExistsError):build_jobs(self.photo,self.reference,self.output,mode=MODES[0])
 
+    def test_missing_reference_cannot_silently_skip_a_sku(self):
+        for folder in ('good', 'missing'):
+            path = self.src / folder
+            path.mkdir()
+            (path / '成品动作1.png').write_bytes(self.photo.read_bytes())
+        (self.src / 'good' / '指定场景.png').write_bytes(self.reference.read_bytes())
+        with patch('batch_color.console.vision_kernel', return_value=True):
+            with self.assertRaisesRegex(ValueError, 'missing'):
+                build_jobs(self.src, '', self.output, mode=MODES[2])
+        self.assertFalse(self.output.exists())
+
+    def test_flagged_set_is_visible_in_console(self):
+        from batch_color.console import main, Job
+        job = Job([self.photo], self.reference, self.output, MODES[2], True, {})
+        with patch('builtins.input', side_effect=['2', str(self.src), str(self.output)]), \
+                patch('batch_color.console.build_jobs', return_value=[job]), \
+                patch.object(Job, 'run', return_value=(self.output, {'within_person_tolerance': False,
+                    'reference_mask': {'review_reasons': ['edge_missing_support']},
+                    'edge_review': {'01.png': ['suspected_filled_gap']}})), \
+                patch('builtins.print') as log:
+            main()
+        self.assertIn('人物色彩差异超限', str(log.call_args_list))
+        self.assertIn('01.png 需要复核边缘', str(log.call_args_list))
+        self.assertIn('检查参考图', str(log.call_args_list))
+
     def test_reference_in_input_folder_is_excluded(self):
         other=self.src/'other.png';Image.new('RGB',(64,80)).save(other)
         jobs=build_jobs(self.src,self.photo,self.output,mode=MODES[1])
-        self.assertEqual(len(jobs),1);self.assertIn(str(other),jobs[0])
+        self.assertEqual(len(jobs),1);self.assertEqual(jobs[0].sources,[other])
 
     def test_sku_uses_existing_two_region_cli_and_requires_native_backend(self):
         sku=self.src/'example';sku.mkdir()
         Image.new('RGB',(64,80)).save(sku/'指定场景.png')
         Image.new('RGB',(64,80)).save(sku/'成品动作1.png')
-        with patch('batch_color.console.find_vision_helper',return_value=None):
+        with patch('batch_color.console.find_vision_helper',return_value=None), patch('batch_color.console.vision_kernel', return_value=None):
             with self.assertRaises(ValueError):build_jobs(self.src,'',self.output,mode=MODES[2])
         with patch('batch_color.console.find_vision_helper',return_value=Path('helper')):
             jobs=build_jobs(self.src,'',self.output,mode=MODES[2])
-        self.assertEqual(len(jobs),1);self.assertIn('sku-pilot',jobs[0])
-        self.assertIn('person-background',jobs[0]);self.assertNotIn('sku-precision',jobs[0])
+        self.assertEqual(len(jobs),1)
+        with patch('batch_color.console.run_fast_batch') as run:
+            jobs[0].run()
+            self.assertTrue(run.call_args.kwargs['shared'])
+            self.assertEqual(run.call_args.args[1], sku/'指定场景.png')
 
-    def test_frozen_workers_reenter_the_bundled_cli(self):
-        with patch('sys.frozen',True,create=True):
-            self.assertEqual(cli_command()[1:],['--cli'])
+    def test_batch_is_one_in_process_job_for_one_reference(self):
+        other = self.src/'other.png'
+        Image.new('RGB',(64,80)).save(other)
+        jobs=build_jobs(self.src,self.reference,self.output,mode=MODES[1],person=False)
+        self.assertEqual(len(jobs),1)
+        with patch('batch_color.console.vision_kernel',return_value=True), \
+                patch('batch_color.console.run_fast_batch') as run:
+            jobs[0].run()
+            self.assertEqual(run.call_count,1)
+            self.assertEqual(run.call_args.args[0], [self.photo,other])
+            self.assertEqual(run.call_args.kwargs['person_strength'],0.)
 
     def test_terminal_drag_path_and_default_are_parsed_without_shell(self):
         with patch('builtins.input',return_value='/tmp/a\\ b/image.png '):
